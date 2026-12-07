@@ -15,7 +15,7 @@ def test_ibus_engine_end_to_end():
         pytest.skip("dbus-run-session or ibus-daemon not installed")
     if subprocess.run(["/usr/bin/python3", "-c", "import gi"], capture_output=True).returncode:
         pytest.skip("PyGObject not installed for the system python")
-    if not (ROOT / "outputs" / "ngram" / "zhtw-o4").exists():
+    if not any((ROOT / "outputs" / "ngram" / name).exists() for name in ("zhtw-o4-q16", "zhtw-o4")):
         pytest.skip("n-gram model not built")
     out = subprocess.run(
         ["dbus-run-session", "--", "/usr/bin/python3", str(ROOT / "tests" / "e2e_ibus.py")],

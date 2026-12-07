@@ -4,7 +4,9 @@ import pytest
 
 from zhuyin_ime.composer import Composer
 
-NGRAM = Path(__file__).parents[1] / "outputs" / "ngram" / "zhtw-o4"
+_NGRAMS = Path(__file__).parents[1] / "outputs" / "ngram"
+# The server default (compact) model if built, else the counts model.
+NGRAM = next((p for p in (_NGRAMS / "zhtw-o4-q16", _NGRAMS / "zhtw-o4") if p.exists()), _NGRAMS / "zhtw-o4")
 
 
 def test_composer_slots_and_tones():
