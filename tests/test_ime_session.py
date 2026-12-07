@@ -86,6 +86,47 @@ def test_composing_shows_bopomofo_and_backspace(engine):
     assert not st.handled  # nothing left: let the application handle it
 
 
+def test_typing_inserts_at_the_cursor(engine):
+    from zhuyin_ime.session import Key
+
+    s = engine.new_session()
+    type_keys(s, "ji3au/6wu0 ")  # wo3 ming2 tian
+    s.process_key(Key(name="Left"))
+    s.process_key(Key(name="Left"))  # between wo and ming
+    st = type_keys(s, "y9")  # zai, still being composed at the cursor
+    assert st.preedit == "我ㄗㄞ明天" and st.cursor == 3
+    st = s.process_key(Key(name="Left"))  # arrows wait until the syllable is finished
+    assert st.handled and st.preedit == "我ㄗㄞ明天" and st.cursor == 3
+    st = s.process_key(Key(char="4"))
+    assert s.syllables == ["ㄨㄛˇ", "ㄗㄞˋ", "ㄇㄧㄥˊ", "ㄊㄧㄢ"]
+    assert len(st.preedit) == 4 and st.cursor == 2
+    st = s.process_key(Key(char=",", ctrl=True))  # punctuation lands at the cursor too
+    assert s.syllables[2] == "，" and st.preedit[2] == "，" and st.cursor == 3
+    st = s.process_key(Key(char="k", english=True))  # and English letters
+    assert s.syllables[3] == "k" and st.preedit[3] == "k" and st.cursor == 4
+    st = s.process_key(Key(name="BackSpace"))  # removes what was just inserted
+    assert s.syllables == ["ㄨㄛˇ", "ㄗㄞˋ", "，", "ㄇㄧㄥˊ", "ㄊㄧㄢ"] and st.cursor == 3
+    st = s.process_key(Key(name="Return"))
+    assert len(st.commit) == 5 and st.commit[2] == "，" and st.preedit == ""
+
+
+def test_insert_shifts_locks_after_the_cursor(engine):
+    from zhuyin_ime.session import Key
+
+    s = engine.new_session()
+    type_keys(s, "au/6wu0 ")  # ming2 tian
+    st = s.process_key(Key(name="Down"))  # phrases ending at the end
+    assert "明天" in st.candidates
+    s.process_key(Key(char=str(st.candidates.index("明天") + 1)))
+    assert s.locks == {(0, 2): "明天"}
+    s.process_key(Key(name="Home"))
+    st = type_keys(s, "ji3")  # wo3 before the locked phrase
+    assert s.locks == {(1, 3): "明天"} and st.preedit.endswith("明天") and st.cursor == 1
+    s.process_key(Key(name="Right"))  # inside the locked phrase
+    type_keys(s, "y94")
+    assert s.locks == {} and len(s.syllables) == 4 and s.cursor == 3
+
+
 def test_candidate_window_locks_choice(engine):
     from zhuyin_ime.session import Key
 
@@ -100,26 +141,91 @@ def test_candidate_window_locks_choice(engine):
     assert st.preedit.endswith(target) and not st.candidates
 
 
-def test_punctuation_commits(engine):
+def test_punctuation_stays_in_preedit_until_enter(engine):
     from zhuyin_ime.session import Key
 
     s = engine.new_session()
     type_keys(s, "ji3")
     st = s.process_key(Key(char="<", shift=True))
-    assert st.commit == "我，"
+    assert st.commit == "" and st.preedit == "我，"
+    st = type_keys(s, "au/6wu0 ")
+    assert st.preedit == "我，明天"
+    st = s.process_key(Key(name="Return"))
+    assert st.commit == "我，明天" and s.history.endswith("我，明天\n")
 
 
-def test_rerank_applies_only_to_current_version(engine):
+def test_ctrl_punctuation(engine):
+    from zhuyin_ime.session import Key
+
+    s = engine.new_session()
+    type_keys(s, "ji3")
+    st = s.process_key(Key(char=",", ctrl=True))
+    assert st.handled and st.preedit == "我，"
+    st = s.process_key(Key(char=".", ctrl=True))
+    assert st.preedit == "我，。"
+    assert not s.process_key(Key(char="c", ctrl=True)).handled  # other Ctrl chords pass through
+
+
+def test_punctuation_finishes_the_syllable_being_composed(engine):
+    from zhuyin_ime.session import Key
+
+    s = engine.new_session()
+    type_keys(s, "ji")  # wo, no tone key yet
+    st = s.process_key(Key(char=",", ctrl=True))
+    assert s.syllables == ["ㄨㄛ", "，"] and len(st.preedit) == 2 and st.preedit.endswith("，")
+
+
+def test_candidates_before_trailing_punctuation(engine):
+    from zhuyin_ime.session import Key
+
+    s = engine.new_session()
+    type_keys(s, "ji3au/6wu0 ")
+    s.process_key(Key(char=",", ctrl=True))
+    st = s.process_key(Key(name="Down"))  # phrases ending before the comma
+    assert "明天" in st.candidates and st.highlight == 0
+    # Walk the highlight to a one character alternative for the last syllable.
+    target = next(p for _, _, p in s.cand_items if len(p) == 1 and p != "天")
+    while st.candidates[st.highlight] != target:
+        st = s.process_key(Key(name="Down"))
+    st = s.process_key(Key(name="Return"))
+    assert st.preedit == "我明" + target + "，" and not st.candidates and st.commit == ""
+
+
+def test_candidate_highlight_moves_and_turns_pages(engine):
+    from zhuyin_ime.session import PAGE_SIZE, Key
+
+    s = engine.new_session()
+    type_keys(s, "ji3au/6wu0 g ")  # wo ming tian shi, the last one without a tone
+    st = s.process_key(Key(name="Down"))
+    assert st.pages > 2 and st.highlight == 0
+    st = s.process_key(Key(name="Down"))
+    assert (st.page, st.highlight) == (0, 1)
+    st = s.process_key(Key(name="Up"))
+    st = s.process_key(Key(name="Up"))  # past the top: last item of the last page
+    assert st.page == st.pages - 1 and st.highlight == len(st.candidates) - 1
+    st = s.process_key(Key(name="Down"))  # past the bottom: first item of the first page
+    assert (st.page, st.highlight) == (0, 0)
+    for _ in range(PAGE_SIZE):
+        st = s.process_key(Key(name="Down"))
+    assert (st.page, st.highlight) == (1, 0)
+    st = s.process_key(Key(char=" "))
+    assert st.page == 2 % st.pages and st.highlight == 0
+    picked = st.candidates[0]
+    st = s.process_key(Key(name="Return"))
+    assert st.preedit.endswith(picked) and not st.candidates and st.commit == ""
+
+
+def test_rerank_applies_only_to_current_input(engine):
     s = engine.new_session()
     type_keys(s, "ji au/ wu0 ")
     req = s.rerank_request()
     assert req is not None
-    version, _, kbest, syllables = req
+    key, _, kbest, syllables = req
     assert len(syllables) == 3 and len(kbest) > 10  # the decoder now keeps a deep list
-    st = s.apply_choice(version, kbest[1].text)
+    st = s.apply_choice(key, kbest[1].text)
     assert st is not None and st.preedit == kbest[1].text
     type_keys(s, "y9 ")
-    assert s.apply_choice(version, kbest[1].text) is None  # stale
+    assert s.apply_choice(key, kbest[1].text) is None  # stale
 
 
 def test_pool_policy():
@@ -134,3 +240,68 @@ def test_pool_policy():
     # Boundary: half the syllables marked counts as typed with tones.
     assert typed_with_tones(["ㄨㄛˇ", "ㄇㄧㄥ"])
     assert not typed_with_tones(["ㄨㄛ"])
+
+
+def test_rerank_per_segment_survives_typing_after_punctuation(engine):
+    from zhuyin_ime.session import Key
+
+    s = engine.new_session()
+    type_keys(s, "ji au/ wu0 ")
+    s.process_key(Key(char=",", ctrl=True))
+    key, _, kbest, syllables = s.rerank_request()
+    assert len(syllables) == 3
+    st = s.apply_choice(key, kbest[1].text)
+    assert st.preedit == kbest[1].text + "，"
+    assert s.apply_choice(key, kbest[2].text) is None  # already scored
+    st = type_keys(s, "y9 ")
+    assert st.preedit.startswith(kbest[1].text + "，")  # the first segment keeps its choice
+    key2, context, _, syllables2 = s.rerank_request()
+    assert syllables2 == ["ㄗㄞ"] and context.endswith(kbest[1].text + "，")
+
+
+def test_arrow_and_page_keys_never_commit(engine):
+    from zhuyin_ime.session import Key
+
+    s = engine.new_session()
+    assert not s.process_key(Key(name="Up")).handled  # nothing typed: the application gets it
+    type_keys(s, "ji3au/6wu0 ")
+    for name in ("Up", "Page_Up", "Page_Down"):
+        st = s.process_key(Key(name=name))
+        assert st.handled and st.commit == "" and st.preedit == "我明天" and not st.candidates
+    st = type_keys(s, "a")  # a syllable still being composed
+    for name in ("Down", "Up"):
+        st = s.process_key(Key(name=name))
+        assert st.handled and st.commit == "" and st.preedit == "我明天ㄇ" and not st.candidates
+
+
+def test_english_mode(engine):
+    from zhuyin_ime.session import Key
+
+    s = engine.new_session()
+    assert not s.process_key(Key(char="a", english=True)).handled  # empty preedit: the application types it
+    type_keys(s, "ji3")
+    for ch in "OK ":
+        st = s.process_key(Key(char=ch, shift=ch != " ", english=True))
+    assert st.handled and st.preedit == "我OK " and st.commit == ""  # joins the preedit
+    assert not s.process_key(Key(char=",", ctrl=True, english=True)).handled  # Ctrl chords pass through
+    st = s.process_key(Key(name="BackSpace", english=True))
+    assert st.preedit == "我OK"
+    st = type_keys(s, "au/6")  # back in Chinese mode: ming2 after the English text
+    assert st.preedit.startswith("我OK") and len(st.preedit) == 4
+    preedit = st.preedit
+    st = s.process_key(Key(name="Return", english=True))
+    assert st.commit == preedit and st.preedit == ""
+
+
+def test_rerank_choice_outside_kbest_and_rejected_choices(engine):
+    s = engine.new_session()
+    type_keys(s, "ji au/ wu0 ")
+    key, _, kbest, _ = s.rerank_request()
+    assert s.apply_choice(key, "XY") is None  # wrong length: rejected
+    assert s.rerank_request() is None  # but marked as scored, so it is not requested again
+    type_keys(s, "y9 ")
+    key, _, kbest, _ = s.rerank_request()
+    other = "ABCD"  # e.g. a libchewing candidate that is not in the decoder k-best
+    assert other not in {d.text for d in kbest}
+    st = s.apply_choice(key, other)
+    assert st is not None and st.preedit == other

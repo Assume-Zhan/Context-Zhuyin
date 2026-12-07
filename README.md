@@ -119,6 +119,19 @@ the kernel can reclaim (at the cost of slower lookups afterwards). Details:
 
 To stop it: Ctrl+C, or `pkill -f zhuyin_ime.server` in the container.
 
+To use the input method every day, run the server as its own service
+instead; it restarts with Docker, so it is back after a reboot:
+
+```bash
+docker compose -f docker/docker-compose.yml up -d phonetic-candidate-ime
+docker compose -f docker/docker-compose.yml logs -f phonetic-candidate-ime
+```
+
+It runs the Qwen GPU reranker without `--graph`; set other server options
+with `ZHUYIN_IME_ARGS` in `docker/.env` (for example
+`ZHUYIN_IME_ARGS=--reranker outputs/lm/qwen2.5-0.5b-zhtw --graph` on an
+RTX 5090) and run the `up -d` again. `docker compose down` stops it too.
+
 Without Docker, the decoder-only server runs on the host with Python 3.10+
 and numpy, once `outputs/dict/` and `outputs/ngram/zhtw-o4-q16` exist (the
 CPU reranker additionally needs `pip install onnxruntime` and the ONNX files
@@ -128,6 +141,24 @@ exported in step 2, no PyTorch; the libchewing 0.14 n-best needs a libchewing
 ```bash
 PYTHONPATH=src python3 -m zhuyin_ime.server
 ```
+
+The GPU reranker also runs on the host. (The container needs no driver
+upgrade either: `docker/host_setup.sh` picks a CUDA 12.4 base image when the
+driver is older than 580.) A PyTorch CUDA 12.x build also runs
+on older 12.x drivers through CUDA minor version compatibility (tested:
+driver 550, torch 2.9.0+cu128, RTX 3060). With
+PyTorch already installed for the system Python, add the rest in a venv
+that sees it:
+
+```bash
+python3 -m venv --system-site-packages .venv
+.venv/bin/pip install -U pip
+.venv/bin/pip install transformers==5.19.0 "pillow>=10"   # Ubuntu 22.04 ships a too old Pillow
+TOKENIZERS_PARALLELISM=false PYTHONPATH=src .venv/bin/python -m zhuyin_ime.server \
+    --reranker outputs/lm/qwen2.5-0.5b-zhtw
+```
+
+Leave out `--graph` on smaller GPUs; see [docs/ime.md](docs/ime.md).
 
 The server lowers its own priority (`--nice 5`) and sleeps when idle.
 
@@ -157,9 +188,13 @@ and add "Zhuyin LM" under Settings > Keyboard > Input Sources (Chinese
 
 Dai Chien (standard) layout. Finish each syllable with a tone key
 (`6` `3` `4` `7`) or with Space to leave the tone open; the sentence is
-converted as you type. Down opens the candidate window, `1` to `9` pick (the
-choice is kept), Enter commits, Shift+`,` and Shift+`.` type full width
-punctuation. The full key table is in [docs/ime.md](docs/ime.md).
+converted as you type. Down opens the candidate window; Up and Down move the
+highlight and Enter picks it, or `1` to `9` pick directly (the choice is
+kept). Enter commits. Shift+`,` and Shift+`.`, or Ctrl+`,` and Ctrl+`.`, type
+full width punctuation, which stays in the preedit until Enter, so you can
+still pick phrases before it. Tap Shift to switch between Chinese and
+English; it also drops the text not committed yet. The full key table is in
+[docs/ime.md](docs/ime.md).
 
 ### Troubleshooting
 

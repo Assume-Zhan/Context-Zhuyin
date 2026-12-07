@@ -33,7 +33,14 @@ host desktop session                      dev container (or any machine with the
 
 ## Running
 
-In the dev container (from the repo root):
+As a service that restarts with Docker (Qwen reranker on the GPU; options
+in `ZHUYIN_IME_ARGS` in `docker/.env`):
+
+```bash
+docker compose -f docker/docker-compose.yml up -d phonetic-candidate-ime
+```
+
+Or by hand in the dev container (from the repo root):
 
 ```bash
 python -m zhuyin_ime.server                                                 # decoder only, CPU
@@ -41,7 +48,11 @@ python -m zhuyin_ime.server --reranker outputs/charlm/small --reranker-type char
 python -m zhuyin_ime.server --reranker outputs/lm/qwen2.5-0.5b-zhtw --graph  # GPU reranker
 ```
 
-- `--graph` replays the Qwen reranker as a CUDA graph.
+- `--graph` replays the Qwen reranker as a CUDA graph. Leave it off on an
+  RTX 3060: there it was slower than eager (31 ms instead of 18 ms per call,
+  10 candidates, measured with the earlier 16 x 24 token graph), since the
+  padding costs that GPU more compute than the kernel launches save. The
+  current graph pads to 32 x 24 tokens and has not been measured on the 3060.
 - Fusion weights come from dev tuning, per reranker and pool type
   (`--fusion-preset`, default follows `--reranker-type`).
 - libchewing 0.14 adds its n-best to the pool for input typed with tones.
@@ -55,7 +66,8 @@ python -m zhuyin_ime.server --reranker outputs/lm/qwen2.5-0.5b-zhtw --graph  # G
 ## Candidate pool
 
 The reranker does not only reorder the decoder's 1-best alternatives; it
-picks from a pool that depends on how the user types:
+picks from a pool that depends on how the user types (built for each
+segment between punctuation marks on its own):
 
 - **typed with tones** (at least half of the syllables have a tone mark):
   the decoder's 10-best followed by libchewing 0.14's whole sentence n-best
@@ -178,14 +190,34 @@ desktop input source settings and ibus-daemon starts it on demand.
 | bopomofo keys | compose a syllable; a symbol of a filled slot replaces it |
 | `6` `3` `4` `7` | finish the syllable with tone 2, 3, 4, neutral |
 | Space | finish the syllable without a tone (matches any tone); with nothing being composed, open the candidate window |
-| Down | open the candidate window at the cursor (at the end: phrases ending there) |
+| Down | open the candidate window at the cursor (at the end: phrases ending there, before any trailing punctuation) |
 | `1` to `9` | pick a candidate; the choice is locked for later conversions |
-| Space, Down / Up, Page keys | next / previous candidate page |
+| Down / Up (window open) | move the highlight; past the last or first item, turn the page |
+| Enter (window open) | pick the highlighted candidate |
+| Space, Page Down / Page Up | next / previous candidate page |
+| Up, Page keys (window closed), Down while composing a syllable | ignored while there is a preedit, so a stray key never commits it |
 | Enter | commit the preedit |
 | BackSpace / Delete | delete a symbol or a syllable |
-| Left / Right / Home / End | move the cursor between syllables |
+| Left / Right / Home / End | move the cursor between syllables (finish or drop the syllable being composed first); new syllables, punctuation and English letters are inserted at the cursor |
 | Esc | close the candidate window, drop the syllable being composed, or clear |
-| Shift + `,` `.` `/` `1` `;` and `[` `]` `'` `\` | full width punctuation, commits first |
+| Shift + `,` `.` `/` `1` `;` and `[` `]` `'` `\` | full width punctuation |
+| Ctrl + `,` `.` `;` (and Ctrl with the keys above) | full width comma, period, semicolon (and the same as above) |
+| Shift, tapped alone | switch between Chinese and English input and drop the text not committed yet (the top bar shows the mode) |
+
+Punctuation goes into the preedit like a syllable and is committed with it
+on Enter, so phrases before it can still be picked. It splits the input
+into segments that are decoded separately, each with the text before it as
+context; the reranker scores the segments in order, and a segment keeps its
+reranked choice while typing continues after it. A syllable still being
+composed when punctuation is typed is finished without a tone.
+
+Tapping Shift also drops whatever is not committed yet (the preedit, the
+syllable being composed and the candidate window), so noticing a wrong start
+and switching to English needs no BackSpace. In English mode keys go
+straight to the application, Ctrl chords included. The mode is shared by all
+windows; a Shift held longer than half a second or used with another key
+does not switch it. (The server still accepts English characters into an
+existing preedit for front ends that switch without dropping it.)
 
 Committed text becomes the context for the next conversion (the n-gram sees
 its tail, the reranker the last 64 tokens).
@@ -194,7 +226,4 @@ its tail, the reranker the last 64 tokens).
 
 - Only the Dai Chien layout; no user dictionary or learning yet.
 - No initials only (abbreviated) input mode.
-- Typing inserts at the end; the cursor is for candidate selection only.
-- The reranker pool is the decoder's 10-best; libchewing 0.14's n-best is
-  not merged in yet.
 - Fcitx5 front end not written; the server protocol is framework independent.

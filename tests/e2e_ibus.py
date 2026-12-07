@@ -39,6 +39,10 @@ def pump(seconds: float) -> None:
 def main() -> None:
     tmp = tempfile.mkdtemp(prefix="ibus-e2e-")
     env = dict(os.environ, PYTHONPATH=str(ROOT / "src"), HOME=tmp, XDG_CONFIG_HOME=tmp, XDG_CACHE_HOME=tmp)
+    # Ignore installed components (scripts/ibus/install.sh --system registers a
+    # zhuyin-lm engine that talks to the live server, not the one started here).
+    env["IBUS_COMPONENT_PATH"] = os.path.join(tmp, "component")
+    os.makedirs(env["IBUS_COMPONENT_PATH"])
     procs = []
     try:
         daemon = subprocess.Popen(
@@ -61,8 +65,11 @@ def main() -> None:
         os.environ["IBUS_ADDRESS"] = address
 
         sock = os.path.join(tmp, "ime.sock")
+        # The engine needs PyGObject (system Python); the server needs numpy,
+        # which may live in another interpreter (conda in the CUDA 12.4 image).
+        server_python = os.environ.get("ZHUYIN_SERVER_PYTHON", sys.executable)
         server = subprocess.Popen(
-            [sys.executable, "-m", "zhuyin_ime.server", "--socket", sock, "--nice", "0"],
+            [server_python, "-m", "zhuyin_ime.server", "--socket", sock, "--nice", "0"],
             env=env,
             cwd=ROOT,
             stdout=subprocess.PIPE,
@@ -95,15 +102,30 @@ def main() -> None:
         preedits: list[str] = []
         ic.connect("commit-text", lambda _ic, text: commits.append(text.get_text()))
         ic.connect("update-preedit-text", lambda _ic, text, cursor, visible: preedits.append(text.get_text()))
-        caps = IBus.Capabilite.PREEDIT_TEXT | IBus.Capabilite.FOCUS | IBus.Capabilite.LOOKUP_TABLE
+        ic.connect("hide-preedit-text", lambda _ic: preedits.append(""))  # an empty preedit is hidden
+        tables: list[dict] = []
+
+        def on_table(_ic, table, visible) -> None:
+            vertical = table.get_orientation() == IBus.Orientation.VERTICAL
+            tables.append({"cursor": table.get_cursor_pos(), "vertical": vertical})
+
+        ic.connect("update-lookup-table", on_table)
+        modes: list[str] = []
+        ic.connect("update-property", lambda _ic, prop: modes.append(prop.get_symbol().get_text()))
+        caps = (
+            IBus.Capabilite.PREEDIT_TEXT
+            | IBus.Capabilite.FOCUS
+            | IBus.Capabilite.LOOKUP_TABLE
+            | IBus.Capabilite.PROPERTY
+        )
         ic.set_capabilities(caps)
         ic.focus_in()
         ic.set_engine("zhuyin-lm")
         pump(0.5)
 
-        def press(keyval: int) -> bool:
-            handled = ic.process_key_event(keyval, 0, 0)
-            ic.process_key_event(keyval, 0, IBus.ModifierType.RELEASE_MASK)
+        def press(keyval: int, state: int = 0) -> bool:
+            handled = ic.process_key_event(keyval, 0, state)
+            ic.process_key_event(keyval, 0, state | IBus.ModifierType.RELEASE_MASK)
             pump(0.05)
             return handled
 
@@ -113,7 +135,50 @@ def main() -> None:
         last_preedit = preedits[-1] if preedits else ""
         press(IBus.KEY_Return)
         pump(0.3)
-        print(json.dumps({"commits": commits, "last_preedit": last_preedit}, ensure_ascii=False))
+        # Ctrl+, keeps a comma in the preedit; Down opens the candidate window
+        # and Down again moves the highlight; Enter picks it, Enter commits.
+        for ch in "ji3":
+            press(IBus.unicode_to_keyval(ch))
+        press(IBus.KEY_comma, IBus.ModifierType.CONTROL_MASK)
+        for ch in "au/6wu0 ":
+            press(IBus.unicode_to_keyval(ch))
+        comma_preedit = preedits[-1] if preedits else ""
+        press(IBus.KEY_Down)
+        press(IBus.KEY_Down)
+        table = tables[-1] if tables else {}
+        press(IBus.KEY_Return)
+        press(IBus.KEY_Return)
+        pump(0.3)
+
+        shift_up = IBus.ModifierType.SHIFT_MASK | IBus.ModifierType.RELEASE_MASK
+
+        def tap_shift() -> None:
+            ic.process_key_event(IBus.KEY_Shift_L, 0, 0)
+            ic.process_key_event(IBus.KEY_Shift_L, 0, shift_up)
+            pump(0.05)
+
+        # Tap Shift: English, and with nothing typed the key goes to the application.
+        tap_shift()
+        english_passthrough = not press(IBus.unicode_to_keyval("a"))
+        tap_shift()  # back to Chinese
+        for ch in "ji3":
+            press(IBus.unicode_to_keyval(ch))
+        # Shift used as a modifier (Shift+< for a comma) must not toggle.
+        ic.process_key_event(IBus.KEY_Shift_L, 0, 0)
+        press(IBus.KEY_less, IBus.ModifierType.SHIFT_MASK)
+        ic.process_key_event(IBus.KEY_Shift_L, 0, shift_up)
+        pump(0.05)
+        comma_only = preedits[-1] if preedits else ""
+        tap_shift()  # English: drops the uncommitted text, then keys go to the application
+        dropped_preedit = preedits[-1] if preedits else ""
+        english_after_drop = not any(press(IBus.unicode_to_keyval(ch)) for ch in "ok")
+        tap_shift()
+        pump(0.3)
+        result = {"commits": commits, "last_preedit": last_preedit, "comma_preedit": comma_preedit}
+        result |= {"english_passthrough": english_passthrough, "modes": modes}
+        result |= {"comma_only": comma_only, "dropped_preedit": dropped_preedit}
+        result |= {"english_after_drop": english_after_drop}
+        print(json.dumps(result | {"table": table}, ensure_ascii=False))
     finally:
         for p in reversed(procs):
             p.terminate()
