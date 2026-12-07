@@ -91,8 +91,10 @@ class Lexicon:
     Conditions: "full", "notone" and "initial" as in the benchmark, plus
     "mixed" for live typing, where a syllable typed with a tone mark must
     match exactly and a syllable typed without one matches any tone. In the
-    mixed condition a phrase does not match a span that types one of its
-    characters with a reading in `exclude` (default VARIANT_READINGS).
+    mixed condition a phrase that matches a toned span is ranked by the
+    frequency of the readings that match, not of all its readings, and a
+    phrase does not match a span that types one of its characters with a
+    reading in `exclude` (default VARIANT_READINGS).
     """
 
     def __init__(
@@ -111,8 +113,9 @@ class Lexicon:
             exclude = VARIANT_READINGS if condition == "mixed" else frozenset()
         self.exclude = exclude
         index: dict[tuple[str, ...], dict[str, int]] = defaultdict(dict)
-        # Full readings of every phrase, for exact matching and consistency checks.
-        self.full_readings: dict[str, set[tuple[str, ...]]] = defaultdict(set)
+        # Full readings of every phrase with their frequency, for exact
+        # matching, consistency checks and toned lookups.
+        self.full_readings: dict[str, dict[tuple[str, ...], int]] = defaultdict(dict)
         for e in entries:
             if len(e.phrase) > max_len or not PURE_HAN.match(e.phrase):
                 continue
@@ -121,7 +124,8 @@ class Lexicon:
             key = tuple(sys.intern(x) for x in derive_condition(list(e.full), key_condition))
             bucket = index[key]
             bucket[e.phrase] = max(bucket.get(e.phrase, 0), e.freq)
-            self.full_readings[e.phrase].add(e.full)
+            readings = self.full_readings[e.phrase]
+            readings[e.full] = max(readings.get(e.full, 0), e.freq)
         # Sort each bucket by frequency, most frequent first.
         self.index = {k: sorted(v.items(), key=lambda kv: -kv[1]) for k, v in index.items()}
         self._span_cache: dict[tuple[tuple[str, ...], int | None], list[tuple[str, int]]] = {}
@@ -148,12 +152,17 @@ class Lexicon:
             return hit
         hits = self.index.get(self.key(syllables), [])
         if self.condition == "mixed" and any(has_tone(s) for s in syllables):
-            hits = [
-                (p, f)
-                for p, f in hits
-                if not (self.exclude and uses_variant(p, syllables, self.exclude))
-                and any(self._reading_ok(r, syllables) for r in self.full_readings[p])
-            ]
+            # The bucket holds the highest frequency over all tones; a toned
+            # span ranks a phrase by the readings it actually matches.
+            matched = []
+            for p, _ in hits:
+                if self.exclude and uses_variant(p, syllables, self.exclude):
+                    continue
+                freqs = [f for r, f in self.full_readings[p].items() if self._reading_ok(r, syllables)]
+                if freqs:
+                    matched.append((p, max(freqs)))
+            matched.sort(key=lambda pf: -pf[1])  # stable: ties keep the bucket order
+            hits = matched
         hits = hits[:limit] if limit else hits
         if len(self._span_cache) > 20_000:
             self._span_cache.clear()

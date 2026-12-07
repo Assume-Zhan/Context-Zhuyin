@@ -104,10 +104,14 @@ correct). 200 sentences: standard error about 2.8 points. CPU numbers are from t
 dev host's Threadripper 3955WX; GPU memory is the server process's own
 (the GPU was shared with an unrelated job during these runs). The reranker
 runs in its own thread and pushes its result about 100 ms (debounce) after
-the last syllable, so keystrokes never wait for it; after a commit or a
-line end it builds the context cache for the new context in the
-background. The benchmark presses Enter twice after each sentence (commit,
-then end the line; see Context below), so every sentence starts fresh.
+the last syllable, so keystrokes never wait for it; after a commit or a line
+end it builds the context cache for the new context in the background. The
+benchmark presses Enter twice after each sentence (commit, then end the
+line; see Context below), so every sentence starts fresh. Rerun on Dec 7,
+2026 after the context and tone changes below, next to the old code (same
+protocol, RTX 5090 for Qwen): the same sentences correct in all four rows
+measured (decoder only and Qwen with CUDA graph, with and without tones),
+and no rise in key or rerank latency or memory.
 
 ## Memory
 
@@ -239,28 +243,42 @@ Punctuation always ends the n-gram context; the reranker still sees it.
 ## Tones
 
 A syllable typed with a tone mark only matches readings with that tone, but
-variant readings used to make that loose in practice. The libchewing
-dictionary keeps some readings from an old usage in which one character was
-written for another: the demonstrative "na4" (that) also has the reading na3
-of the interrogative "na3" (which), and so do its words for "there", "that
-one" and "those". The n-gram and the reranker do not see readings and prefer
-the far more frequent demonstrative, so typing na3 li3 ("where") often gave
-"there", and na3 bian1 gave "over there". A syllable typed with a tone no
-longer matches a reading listed in `VARIANT_READINGS`
-(`src/zhuyin_rescore/lexicon.py`), and the reranker pool drops libchewing
-candidates that use one (libchewing's own 1-best for na3 ge5 is "that one").
-Typed without a tone, or with tone 4, na still gives the demonstrative, and
-words listed only with the variant reading (a few transliterated place
-names) still match without a tone. The table is curated on purpose: g2pW,
-which made the benchmark readings, never uses many readings that typists in
-Taiwan do (for example bao2 for "thin" or jiao3 for "compare"), so rarity in
-its output is no evidence that a reading is wrong.
+two details used to make that loose in practice:
 
-On the 6,000 dev clauses of the five domains (decoder 1-best, IME lexicon,
-compact n-gram, CPU) this changes one toned clause (an interrogative now
-typed right) and no toneless one. The benchmark's own readings come from
-g2pW, so it cannot show a cost for readings g2pW never produces; that is why
-the table only lists what has been seen to go wrong.
+- **Variant readings.** The libchewing dictionary keeps some readings from
+  an old usage in which one character was written for another: the
+  demonstrative "na4" (that) also has the reading na3 of the interrogative
+  "na3" (which), and so do its words for "there", "that one" and "those".
+  The n-gram and the reranker do not see readings and prefer the far more
+  frequent demonstrative, so typing na3 li3 ("where") often gave "there",
+  and na3 bian1 gave "over there". A syllable typed with a tone no longer
+  matches a reading listed in `VARIANT_READINGS`
+  (`src/zhuyin_rescore/lexicon.py`), and the reranker pool drops
+  libchewing candidates that use one (libchewing's own 1-best for na3 ge5
+  is "that one"). Typed without a tone, or with tone 4, na still gives the
+  demonstrative, and words listed only with the variant reading (a few
+  transliterated place names) still match without a tone. The table is
+  curated on purpose: g2pW, which made the benchmark readings, never uses
+  many readings that typists in Taiwan do (for example bao2 for "thin" or
+  jiao3 for "compare"), so rarity in its output is no evidence that a
+  reading is wrong.
+- **Frequency of the typed reading.** A toned span used to rank a phrase by
+  its most frequent reading over all tones; it now uses the frequency of
+  the readings that match (the candidate window order follows it too).
+
+Decoder 1-best on the 6,000 dev clauses of the five domains (IME lexicon,
+compact n-gram, CPU):
+
+| | toned CER | toneless |
+| --- | --- | --- |
+| before | 4.02% | 7.38% |
+| after both changes | 3.90% (95% CI of the change -0.18 to -0.07 points; 67 clauses better, 23 worse) | identical output |
+
+One changed clause involves the variant reading (an interrogative now typed
+right); the frequency change gives the rest. The benchmark's own readings
+come from g2pW, so it cannot show a cost for readings g2pW never produces;
+that is why the variant table only lists what has been seen to go wrong.
+Lexicon memory is unchanged (67 MB).
 
 ## Limitations (next steps)
 
