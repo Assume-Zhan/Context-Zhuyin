@@ -65,7 +65,59 @@ def test_typing_and_commit(engine):
     assert st.preedit == "我明天再去學校"
     st = s.process_key(Key(name="Return"))
     assert st.commit == "我明天再去學校" and st.preedit == ""
-    assert s.history.endswith("我明天再去學校\n")
+    assert s.history.endswith("我明天再去學校")  # no boundary: the next clause continues it
+
+
+def type_syllables(session, syllables: list[str]):
+    from zhuyin_rescore.zhuyin import syllable_keys
+
+    keys = ""
+    for syl in syllables:
+        k, needs_space = syllable_keys(syl)
+        keys += k + (" " if needs_space else "")
+    return type_keys(session, keys)
+
+
+def test_context_continues_after_enter(engine):
+    """Text committed early with Enter is the context of the next syllables."""
+    from zhuyin_ime.session import Key
+
+    s = engine.new_session()
+    st = type_syllables(s, ["ㄏㄨㄚˊ"])
+    if st.preedit != "滑":
+        st = s.process_key(Key(char=" "))  # pick it from the candidate window
+        st = s.process_key(Key(char=str(st.candidates.index("滑") + 1)))
+    assert s.process_key(Key(name="Return")).commit == "滑"
+    assert type_syllables(s, ["ㄕㄨˇ"]).preedit == "鼠"
+
+
+def test_line_boundaries_in_history(engine):
+    from zhuyin_ime.session import Key
+
+    s = engine.new_session()
+    type_keys(s, "ji3")
+    s.process_key(Key(name="Return"))
+    assert s.history == "我"
+    st = s.process_key(Key(name="Return"))  # nothing to commit: a new line or a sent message
+    assert not st.handled and s.history == "我\n"
+    s.process_key(Key(name="Return"))
+    assert s.history == "我\n"  # one boundary is enough
+    assert not s.process_key(Key(name="BackSpace")).handled
+    assert s.history == "我\n"  # BackSpace in an empty message box deletes nothing
+
+
+def test_backspace_and_cursor_keys_after_commit(engine):
+    from zhuyin_ime.session import Key
+
+    s = engine.new_session()
+    type_keys(s, "ji3au/6wu0 ")
+    s.process_key(Key(name="Return"))
+    assert s.history == "我明天"
+    assert not s.process_key(Key(name="BackSpace")).handled  # the application deletes it
+    assert s.history == "我明"
+    for name in ("Left", "Home", "Up", "Page_Down"):
+        assert not s.process_key(Key(name=name)).handled
+    assert s.history == "我明\n"  # the cursor moved away from the committed text
 
 
 def test_toneless_typing(engine):
@@ -153,7 +205,7 @@ def test_punctuation_stays_in_preedit_until_enter(engine):
     st = type_keys(s, "au/6wu0 ")
     assert st.preedit == "我，明天"
     st = s.process_key(Key(name="Return"))
-    assert st.commit == "我，明天" and s.history.endswith("我，明天\n")
+    assert st.commit == "我，明天" and s.history.endswith("我，明天")
 
 
 def test_ctrl_punctuation(engine):

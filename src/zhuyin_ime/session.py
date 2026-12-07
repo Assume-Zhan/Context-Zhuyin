@@ -182,16 +182,24 @@ class Session:
             st.highlight, st.page, st.pages = self.cand_cursor, self.cand_page, self._pages()
         return st
 
-    def _commit_all(self, boundary: str = "") -> str:
-        """Commit the preedit; boundary is recorded in the history only
-        (Enter ends a line or message, so the next clause starts fresh)."""
+    def _commit_all(self) -> str:
+        """Commit the preedit. The history continues across commits, Enter
+        included: text committed early is the context of what follows."""
         text = self._text() if self.syllables else ""
-        self.history = (self.history + text + boundary)[-HISTORY_CHARS:]
+        self.history = (self.history + text)[-HISTORY_CHARS:]
         self.syllables, self.locks, self.cursor = [], {}, 0
         self.composer.clear()
         self.cand_items = []
         self._decode()
         return text
+
+    def _end_line(self) -> None:
+        """Record a boundary in the history: Enter with nothing to commit
+        ends a line or sends a message, and a cursor key moves the cursor
+        away from the end of the committed text, so neither should be read
+        as the start of what is typed next."""
+        if self.history and not self.history.endswith("\n"):
+            self.history = (self.history + "\n")[-HISTORY_CHARS:]
 
     def _busy(self) -> bool:
         return bool(self.syllables) or not self.composer.empty()
@@ -300,8 +308,9 @@ class Session:
             return State(handled=False, version=self.version)
         if name == "Return":
             if not self._busy():
+                self._end_line()
                 return State(handled=False, version=self.version)
-            return self._state(commit=self._commit_all(boundary="\n"))
+            return self._state(commit=self._commit_all())
         if name == "BackSpace":
             return self._backspace()
         if name == "Delete":
@@ -322,6 +331,7 @@ class Session:
             if not self.composer.empty():
                 return self._state()  # finish or drop the syllable being composed first
             if not self.syllables:
+                self._end_line()
                 return State(handled=False, version=self.version)
             n = len(self.syllables)
             self.cursor = {
@@ -335,6 +345,9 @@ class Session:
             if name == "Down" and self.syllables and self.composer.empty():
                 return self._open_candidates()
             return self._state()  # a stray arrow or page key must not commit the preedit
+        if name in ("Up", "Down", "Page_Up", "Page_Down"):
+            self._end_line()
+            return State(handled=False, version=self.version)
         if self._busy():
             # Any other printable key: commit what we have and let it through.
             commit = self._commit_all()
@@ -404,7 +417,14 @@ class Session:
             self._remove_syllable(self.cursor - 1)
             self.cursor -= 1
             return self._state()
-        return self._state(handled=self._busy())
+        if not self._busy():
+            # The application deletes the last committed character; keep the
+            # history in step so a retyped syllable sees what is left. A line
+            # boundary stays (BackSpace in an empty message box deletes nothing).
+            if self.history and not self.history.endswith("\n"):
+                self.history = self.history[:-1]
+            return State(handled=False, version=self.version)
+        return self._state()  # at the start of the preedit: nothing to delete
 
     # ---------------------------------------------------------------- lifecycle
     def reset(self) -> State:

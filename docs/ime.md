@@ -104,10 +104,10 @@ correct). 200 sentences: standard error about 2.8 points. CPU numbers are from t
 dev host's Threadripper 3955WX; GPU memory is the server process's own
 (the GPU was shared with an unrelated job during these runs). The reranker
 runs in its own thread and pushes its result about 100 ms (debounce) after
-the last syllable, so keystrokes never wait for it; after each commit it
-builds the context cache for the new text in the background. Enter commits
-and also ends the line in the context history, so the next sentence starts
-fresh.
+the last syllable, so keystrokes never wait for it; after a commit or a
+line end it builds the context cache for the new context in the
+background. The benchmark presses Enter twice after each sentence (commit,
+then end the line; see Context below), so every sentence starts fresh.
 
 ## Memory
 
@@ -196,7 +196,8 @@ desktop input source settings and ibus-daemon starts it on demand.
 | Enter (window open) | pick the highlighted candidate |
 | Space, Page Down / Page Up | next / previous candidate page |
 | Up, Page keys (window closed), Down while composing a syllable | ignored while there is a preedit, so a stray key never commits it |
-| Enter | commit the preedit |
+| Enter | commit the preedit (what is typed next still sees it as context) |
+| Enter with nothing to commit | passed to the application; ends the line in the context |
 | BackSpace / Delete | delete a symbol or a syllable |
 | Left / Right / Home / End | move the cursor between syllables (finish or drop the syllable being composed first); new syllables, punctuation and English letters are inserted at the cursor |
 | Esc | close the candidate window, drop the syllable being composed, or clear |
@@ -219,8 +220,21 @@ windows; a Shift held longer than half a second or used with another key
 does not switch it. (The server still accepts English characters into an
 existing preedit for front ends that switch without dropping it.)
 
+## Context
+
 Committed text becomes the context for the next conversion (the n-gram sees
-its tail, the reranker the last 64 tokens).
+its tail, the reranker the last 64 tokens). It carries across Enter: text
+committed early, say the first character of a word before fixing the
+second, or the first half of a sentence, still steers what is typed next.
+The context ends a line (the next input starts like a new sentence) when
+
+- Enter is pressed with nothing to commit (a new line, or a sent message),
+- a cursor key (arrows, Home, End, Page keys) is pressed with nothing to
+  commit, since the cursor then leaves the end of the committed text.
+
+BackSpace with nothing to commit deletes the last committed character in the
+application, and also in the context (within the current line).
+Punctuation always ends the n-gram context; the reranker still sees it.
 
 ## Limitations (next steps)
 

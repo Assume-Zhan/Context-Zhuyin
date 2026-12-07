@@ -21,7 +21,7 @@ class PreferSecond:
 
 
 @pytest.fixture(scope="module")
-def server(tmp_path_factory):
+def engine():
     if not NGRAM.exists():
         pytest.skip("n-gram model not built (scripts/train_ngram.py)")
     try:
@@ -30,10 +30,16 @@ def server(tmp_path_factory):
         load_entries()
     except Exception as exc:
         pytest.skip(f"lexicon unavailable: {exc}")
-    from zhuyin_ime.server import Reranker, build_engine, serve
+    from zhuyin_ime.server import build_engine
+
+    return build_engine(str(NGRAM), "outputs/dict", beam=32)
+
+
+@pytest.fixture(scope="module")
+def server(tmp_path_factory, engine):
+    from zhuyin_ime.server import Reranker, serve
 
     path = str(tmp_path_factory.mktemp("ime") / "ime.sock")
-    engine = build_engine(str(NGRAM), "outputs/dict", beam=32)
     ready = threading.Event()
     reranker = Reranker(PreferSecond(), engine, debounce_ms=20)
     threading.Thread(target=serve, args=(path, engine, reranker, ready), daemon=True).start()
@@ -90,3 +96,39 @@ def test_segments_are_reranked_in_turn(server):
     first, second = pushes[-1]["preedit"].split("，")
     assert first != st["preedit"].split("，")[0]
     c.key(name="Escape")
+
+
+class RecordingReranker:
+    def __init__(self):
+        self.warmed: list[str] = []
+
+    def warm(self, context):
+        self.warmed.append(context)
+
+    def request(self, conn, delay=None):
+        pass
+
+
+def test_context_cache_follows_every_history_change(engine):
+    """The context cache is built in the background when a commit or a line
+    end changes the history, so the next rerank does not build it inline."""
+    from zhuyin_ime.server import Connection
+
+    rec = RecordingReranker()
+    conn = Connection(None, engine, rec)
+    for ch in "ji3":
+        conn.handle({"op": "key", "char": ch})
+    assert rec.warmed == []
+    conn.handle({"op": "key", "name": "Return"})  # commit
+    assert rec.warmed == ["我"]
+    conn.handle({"op": "key", "name": "Return"})  # nothing to commit: line end
+    assert rec.warmed == ["我", "我\n"]
+    conn.handle({"op": "key", "name": "Return"})  # history unchanged
+    assert rec.warmed == ["我", "我\n"]
+    for ch in "ji3":
+        conn.handle({"op": "key", "char": ch})
+    conn.handle({"op": "key", "name": "Return"})
+    assert rec.warmed[-1] == "我\n我"
+    n = len(rec.warmed)
+    conn.handle({"op": "key", "name": "BackSpace"})  # deleted in the application: no warm up
+    assert conn.session.history == "我\n" and len(rec.warmed) == n

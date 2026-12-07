@@ -96,6 +96,9 @@ def main() -> None:
                 client.take_pushes()
             st = client.key(name="Return")
             ok += st["commit"] == r["text"]
+            # The sentences are unrelated: a second Enter (nothing to commit)
+            # ends the line, so the next one does not see this one as context.
+            client.key(name="Return")
         stats = client.request("stats").get("reranker")
         memory = process_memory_mb(server.pid)
         memory["gpu_mb"] = gpu_process_mb(server.pid)

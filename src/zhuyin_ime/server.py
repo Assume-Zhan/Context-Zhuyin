@@ -191,6 +191,7 @@ class Connection:
     def handle(self, msg: dict) -> State | dict:
         op = msg.get("op")
         with self.lock:
+            history = self.session.history
             if op == "key":
                 key = Key(
                     char=msg.get("char", ""),
@@ -212,8 +213,11 @@ class Connection:
             else:
                 st, changed = State(handled=False, version=self.session.version), False
         if self.reranker is not None:
-            if st.commit:
-                self.reranker.warm(self.session.history[-64:])
+            new = self.session.history
+            # A commit or a line end; a deleted character (BackSpace in the
+            # application, often held down) leaves the cache to the next rerank.
+            if new != history and not history.startswith(new):
+                self.reranker.warm(new[-64:])
             if changed and self.session.syllables:
                 self.reranker.request(self)
         return st
