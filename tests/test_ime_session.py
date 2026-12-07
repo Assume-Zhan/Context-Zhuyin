@@ -86,6 +86,47 @@ def test_composing_shows_bopomofo_and_backspace(engine):
     assert not st.handled  # nothing left: let the application handle it
 
 
+def test_typing_inserts_at_the_cursor(engine):
+    from zhuyin_ime.session import Key
+
+    s = engine.new_session()
+    type_keys(s, "ji3au/6wu0 ")  # wo3 ming2 tian
+    s.process_key(Key(name="Left"))
+    s.process_key(Key(name="Left"))  # between wo and ming
+    st = type_keys(s, "y9")  # zai, still being composed at the cursor
+    assert st.preedit == "我ㄗㄞ明天" and st.cursor == 3
+    st = s.process_key(Key(name="Left"))  # arrows wait until the syllable is finished
+    assert st.handled and st.preedit == "我ㄗㄞ明天" and st.cursor == 3
+    st = s.process_key(Key(char="4"))
+    assert s.syllables == ["ㄨㄛˇ", "ㄗㄞˋ", "ㄇㄧㄥˊ", "ㄊㄧㄢ"]
+    assert len(st.preedit) == 4 and st.cursor == 2
+    st = s.process_key(Key(char=",", ctrl=True))  # punctuation lands at the cursor too
+    assert s.syllables[2] == "，" and st.preedit[2] == "，" and st.cursor == 3
+    st = s.process_key(Key(char="k", english=True))  # and English letters
+    assert s.syllables[3] == "k" and st.preedit[3] == "k" and st.cursor == 4
+    st = s.process_key(Key(name="BackSpace"))  # removes what was just inserted
+    assert s.syllables == ["ㄨㄛˇ", "ㄗㄞˋ", "，", "ㄇㄧㄥˊ", "ㄊㄧㄢ"] and st.cursor == 3
+    st = s.process_key(Key(name="Return"))
+    assert len(st.commit) == 5 and st.commit[2] == "，" and st.preedit == ""
+
+
+def test_insert_shifts_locks_after_the_cursor(engine):
+    from zhuyin_ime.session import Key
+
+    s = engine.new_session()
+    type_keys(s, "au/6wu0 ")  # ming2 tian
+    st = s.process_key(Key(name="Down"))  # phrases ending at the end
+    assert "明天" in st.candidates
+    s.process_key(Key(char=str(st.candidates.index("明天") + 1)))
+    assert s.locks == {(0, 2): "明天"}
+    s.process_key(Key(name="Home"))
+    st = type_keys(s, "ji3")  # wo3 before the locked phrase
+    assert s.locks == {(1, 3): "明天"} and st.preedit.endswith("明天") and st.cursor == 1
+    s.process_key(Key(name="Right"))  # inside the locked phrase
+    type_keys(s, "y94")
+    assert s.locks == {} and len(s.syllables) == 4 and s.cursor == 3
+
+
 def test_candidate_window_locks_choice(engine):
     from zhuyin_ime.session import Key
 

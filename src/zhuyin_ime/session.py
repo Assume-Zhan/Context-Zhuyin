@@ -6,8 +6,9 @@ and the committed history used as LM context. Punctuation, and letters typed
 in English mode while there is a preedit, stay in the preedit like syllables
 until Enter, so earlier choices remain editable; they split the input into
 segments that are decoded separately, each with the text before it as
-context. After every change the beam decoder updates the
-segment being typed and the 1-best is shown right away; an optional LM
+context. New syllables and literals are inserted at the cursor, so earlier
+text can be fixed before Enter. After every change the beam decoder updates
+the segment being typed and the 1-best is shown right away; an optional LM
 reranker can later pick a better candidate for a segment (apply_rerank), as
 long as that segment has not changed in the meantime.
 """
@@ -166,9 +167,12 @@ class Session:
 
     def _state(self, handled: bool = True, commit: str = "") -> State:
         text = self._text() if self.syllables else ""
-        preedit = text + self.composer.text()
-        cursor = len(text) + len(self.composer.text()) if not self.composer.empty() else self.cursor
-        st = State(handled=handled, commit=commit, preedit=preedit, cursor=cursor, version=self.version)
+        composing = self.composer.text()
+        pos = min(self.cursor, len(text))  # one preedit character per syllable or literal
+        preedit = text[:pos] + composing + text[pos:]
+        st = State(
+            handled=handled, commit=commit, preedit=preedit, cursor=pos + len(composing), version=self.version
+        )
         if self.cand_items:
             st.candidates = [p for _, _, p in self._page_items(self.cand_page)]
             st.highlight, st.page, st.pages = self.cand_cursor, self.cand_page, self._pages()
@@ -282,9 +286,7 @@ class Session:
         if ch and Composer.handles(ch) and not key.shift:
             if ch in TONE_KEYS:
                 return self._finish_syllable(TONE_KEYS[ch])
-            if self.cursor < len(self.syllables) and self.composer.empty():
-                self.cursor = len(self.syllables)
-            self.composer.feed_symbol(ch)
+            self.composer.feed_symbol(ch)  # composed at the cursor
             return self._state()
         if ch == " ":
             if not self.composer.empty():
@@ -313,6 +315,8 @@ class Session:
                 self._decode()
             return self._state()
         if name in ("Left", "Right", "Home", "End"):
+            if not self.composer.empty():
+                return self._state()  # finish or drop the syllable being composed first
             if not self.syllables:
                 return State(handled=False, version=self.version)
             n = len(self.syllables)
@@ -340,8 +344,7 @@ class Session:
         syl = self.composer.finish(tone)
         if syl is None:
             return self._state()  # not a valid syllable: keep composing
-        self.syllables.append(syl)
-        self.cursor = len(self.syllables)
+        self._insert(syl)
         commit = ""
         if len(self.syllables) > MAX_SYLLABLES:
             commit = self._commit_all()
@@ -357,13 +360,26 @@ class Session:
             syl = self.composer.finish("")
             self.composer.clear()
             if syl is not None:
-                self.syllables.append(syl)
-        self.syllables.append(text)
-        self.cursor = len(self.syllables)
+                self._insert(syl)
+        self._insert(text)
         if len(self.syllables) > MAX_SYLLABLES:
             return self._state(commit=self._commit_all())
         self._decode()
         return self._state()
+
+    def _insert(self, token: str) -> None:
+        """Insert a syllable or literal at the cursor and move the cursor past
+        it. Locked phrases after it shift; a locked phrase it splits is dropped."""
+        index = self.cursor
+        self.syllables.insert(index, token)
+        shifted = {}
+        for (s, e), p in self.locks.items():
+            if e <= index:
+                shifted[(s, e)] = p
+            elif s >= index:
+                shifted[(s + 1, e + 1)] = p
+        self.locks = shifted
+        self.cursor = index + 1
 
     def _remove_syllable(self, index: int) -> None:
         del self.syllables[index]

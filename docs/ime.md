@@ -109,7 +109,7 @@ desktop input source settings and ibus-daemon starts it on demand.
 | Up, Page keys (window closed), Down while composing a syllable | ignored while there is a preedit, so a stray key never commits it |
 | Enter | commit the preedit |
 | BackSpace / Delete | delete a symbol or a syllable |
-| Left / Right / Home / End | move the cursor between syllables |
+| Left / Right / Home / End | move the cursor between syllables (finish or drop the syllable being composed first); new syllables, punctuation and English letters are inserted at the cursor |
 | Esc | close the candidate window, drop the syllable being composed, or clear |
 | Shift + `,` `.` `/` `1` `;` and `[` `]` `'` `\` | full width punctuation |
 | Ctrl + `,` `.` `;` (and Ctrl with the keys above) | full width comma, period, semicolon (and the same as above) |
@@ -137,7 +137,6 @@ its tail, the reranker the last 64 tokens).
 
 - Only the Dai Chien layout; no user dictionary or learning yet.
 - No initials only (abbreviated) input mode.
-- Typing inserts at the end; the cursor is for candidate selection only.
 - The reranker pool is the decoder's 10-best; libchewing 0.14's n-best is
   not merged in yet.
 - Fcitx5 front end not written; the server protocol is framework independent.
