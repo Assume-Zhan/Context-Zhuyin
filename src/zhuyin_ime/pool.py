@@ -10,13 +10,16 @@ Evaluation on the five test domains (docs/results-cpu-reranker.md) showed:
 Space finishes a syllable without a tone mark, which the decoder treats as
 any tone, so tone 1 never carries a mark. Input counts as typed with tones
 when at least half of its syllables carry a mark; libchewing then gets the
-same keys, where Space is tone 1, exactly like the evaluation.
+same keys, where Space is tone 1, exactly like the evaluation. Its
+candidates that read a character with a typed reading the IME lexicon does
+not match (VARIANT_READINGS) are left out of the pool.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
+from zhuyin_rescore.lexicon import VARIANT_READINGS, uses_variant
 from zhuyin_rescore.zhuyin import has_tone
 
 TONED_WITH_CHEWING = "toned+chewing"
@@ -53,9 +56,17 @@ def typed_with_tones(syllables: list[str]) -> bool:
 
 
 class PoolBuilder:
-    def __init__(self, chewing_lib: str | None = None, chewing_syspath: str | None = None, k: int = 30):
-        """chewing_lib: path to a libchewing 0.14 shared library (optional)."""
+    def __init__(
+        self,
+        chewing_lib: str | None = None,
+        chewing_syspath: str | None = None,
+        k: int = 30,
+        exclude: frozenset[tuple[str, str]] = VARIANT_READINGS,
+    ):
+        """chewing_lib: path to a libchewing 0.14 shared library (optional);
+        exclude: (character, reading) pairs a libchewing candidate may not use."""
         self.k = k
+        self.exclude = exclude
         self.chewing = None
         if chewing_lib:
             from zhuyin_rescore.chewing import CHEWING_CONVERSION_ENGINE, Chewing
@@ -68,7 +79,15 @@ class PoolBuilder:
         onebest = self.chewing.convert(syllables).text
         n = len(syllables)
         nbest = tab_nbest(self.chewing, onebest)
-        return [t for t in nbest if len(t) == n and is_han(t) and in_charset(t, "cp950")]
+        return [
+            t
+            for t in nbest
+            if len(t) == n and is_han(t) and in_charset(t, "cp950") and not self.uses_excluded(t, syllables)
+        ]
+
+    def uses_excluded(self, text: str, syllables: list[str]) -> bool:
+        """True if a character of text is read as an excluded reading."""
+        return uses_variant(text, syllables, self.exclude)
 
     def build(self, decoder_texts: list[str], syllables: list[str]) -> tuple[str, list[str]]:
         """Pool type and texts; the decoder's 1-best stays first."""

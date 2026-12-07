@@ -236,6 +236,32 @@ BackSpace with nothing to commit deletes the last committed character in the
 application, and also in the context (within the current line).
 Punctuation always ends the n-gram context; the reranker still sees it.
 
+## Tones
+
+A syllable typed with a tone mark only matches readings with that tone, but
+variant readings used to make that loose in practice. The libchewing
+dictionary keeps some readings from an old usage in which one character was
+written for another: the demonstrative "na4" (that) also has the reading na3
+of the interrogative "na3" (which), and so do its words for "there", "that
+one" and "those". The n-gram and the reranker do not see readings and prefer
+the far more frequent demonstrative, so typing na3 li3 ("where") often gave
+"there", and na3 bian1 gave "over there". A syllable typed with a tone no
+longer matches a reading listed in `VARIANT_READINGS`
+(`src/zhuyin_rescore/lexicon.py`), and the reranker pool drops libchewing
+candidates that use one (libchewing's own 1-best for na3 ge5 is "that one").
+Typed without a tone, or with tone 4, na still gives the demonstrative, and
+words listed only with the variant reading (a few transliterated place
+names) still match without a tone. The table is curated on purpose: g2pW,
+which made the benchmark readings, never uses many readings that typists in
+Taiwan do (for example bao2 for "thin" or jiao3 for "compare"), so rarity in
+its output is no evidence that a reading is wrong.
+
+On the 6,000 dev clauses of the five domains (decoder 1-best, IME lexicon,
+compact n-gram, CPU) this changes one toned clause (an interrogative now
+typed right) and no toneless one. The benchmark's own readings come from
+g2pW, so it cannot show a cost for readings g2pW never produces; that is why
+the table only lists what has been seen to go wrong.
+
 ## Limitations (next steps)
 
 - Only the Dai Chien layout; no user dictionary or learning yet.

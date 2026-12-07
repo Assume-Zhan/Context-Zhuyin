@@ -120,6 +120,39 @@ def test_backspace_and_cursor_keys_after_commit(engine):
     assert s.history == "我明\n"  # the cursor moved away from the committed text
 
 
+@pytest.mark.parametrize(
+    "context, syllables, expected",
+    [
+        ("從", ["ㄋㄚˇ", "ㄌㄧˇ"], "哪裡"),
+        ("我們約在", ["ㄋㄚˇ", "ㄌㄧˇ"], "哪裡"),
+        ("", ["ㄋㄚˇ", "ㄅㄧㄢ"], "哪邊"),
+        ("要坐", ["ㄋㄚˇ", "ㄅㄧㄢ"], "哪邊"),
+        ("", ["ㄋㄚˇ", "ㄍㄜ˙"], "哪個"),
+        ("有", ["ㄋㄚˇ", "ㄒㄧㄝ"], "哪些"),
+        ("", ["ㄊㄚ", "ㄗㄞˋ", "ㄋㄚˇ", "ㄅㄧㄢ"], "他在哪邊"),
+    ],
+)
+def test_tone_three_na_is_the_interrogative(engine, context, syllables, expected):
+    s = engine.new_session()
+    s.history = context
+    assert type_syllables(s, syllables).preedit == expected
+
+
+def test_na_without_tone_three_is_still_the_demonstrative(engine):
+    s = engine.new_session()
+    assert type_syllables(s, ["ㄋㄚˋ", "ㄌㄧˇ"]).preedit == "那裡"
+    s = engine.new_session()
+    s.history = "從"
+    assert type_syllables(s, ["ㄋㄚ", "ㄌㄧˇ"]).preedit == "那裡"  # no tone typed: both match
+    lex = engine.lexicon
+    assert "那" in [p for p, _ in lex.lookup_span(("ㄋㄚ",))]
+    assert "那" not in [p for p, _ in lex.lookup_span(("ㄋㄚˇ",))]
+    assert lex.reading_matches("那裡", ("ㄋㄚˇ", "ㄌㄧˇ")) is False  # a mismatch window in the decoder
+    # A word listed only with the excluded reading still matches without a tone.
+    assert "哈瓦那" in [p for p, _ in lex.lookup_span(("ㄏㄚ", "ㄨㄚ", "ㄋㄚ"))]
+    assert "哈瓦那" not in [p for p, _ in lex.lookup_span(("ㄏㄚ", "ㄨㄚ", "ㄋㄚˇ"))]
+
+
 def test_toneless_typing(engine):
     s = engine.new_session()
     st = type_keys(s, "ji au/ wu0 y9 fm vm, vul ")
@@ -294,6 +327,11 @@ def test_pool_policy():
     # Boundary: half the syllables marked counts as typed with tones.
     assert typed_with_tones(["ㄨㄛˇ", "ㄇㄧㄥ"])
     assert not typed_with_tones(["ㄨㄛ"])
+    # libchewing candidates may not read a character with an excluded reading.
+    assert builder.uses_excluded("那裡", ["ㄋㄚˇ", "ㄌㄧˇ"])
+    assert not builder.uses_excluded("哪裡", ["ㄋㄚˇ", "ㄌㄧˇ"])
+    assert not builder.uses_excluded("那裡", ["ㄋㄚˋ", "ㄌㄧˇ"])
+    assert not builder.uses_excluded("那裡", ["ㄋㄚ", "ㄌㄧˇ"])
 
 
 def test_rerank_per_segment_survives_typing_after_punctuation(engine):

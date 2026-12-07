@@ -22,12 +22,36 @@ from zhuyin_rescore.zhuyin import derive_condition, has_tone, normalize, strip_t
 
 DICT_FILES = ("tsi.dat", "word.dat", "alt.dat")
 
+# (character, reading) pairs that a syllable typed with this tone does not
+# match in the "mixed" (live typing) lexicon. The libchewing dictionary keeps
+# some readings from an old usage in which one character was written for
+# another; modern text writes the other character and typists choose between
+# the two by the tone. With these readings matched, a toned syllable meant for
+# one character also produces the other, and the n-gram and LM, which do not
+# see readings, often prefer it. Syllables typed without a tone still match
+# them, so words listed only with such a reading (some transliterated place
+# names) stay reachable. Offline benchmark lexicons are unchanged.
+VARIANT_READINGS: frozenset[tuple[str, str]] = frozenset(
+    {
+        # The demonstrative read with tone 3, an old spelling of the
+        # interrogative that has this reading.
+        ("那", "ㄋㄚˇ"),
+    }
+)
+
 
 @dataclass(frozen=True)
 class Entry:
     phrase: str
     full: tuple[str, ...]
     freq: int
+
+
+def uses_variant(
+    text: str, syllables: list[str] | tuple[str, ...], exclude: frozenset[tuple[str, str]] = VARIANT_READINGS
+) -> bool:
+    """True if a character of text is typed with one of its excluded readings."""
+    return any((c, s) in exclude for c, s in zip(text, syllables, strict=True))
 
 
 def dump_dictionary(dat_path: str, csv_path: Path) -> None:
@@ -66,14 +90,26 @@ class Lexicon:
 
     Conditions: "full", "notone" and "initial" as in the benchmark, plus
     "mixed" for live typing, where a syllable typed with a tone mark must
-    match exactly and a syllable typed without one matches any tone.
+    match exactly and a syllable typed without one matches any tone. In the
+    mixed condition a phrase does not match a span that types one of its
+    characters with a reading in `exclude` (default VARIANT_READINGS).
     """
 
-    def __init__(self, entries: list[Entry], condition: str, charset: str | None = "cp950", max_len: int = 6):
+    def __init__(
+        self,
+        entries: list[Entry],
+        condition: str,
+        charset: str | None = "cp950",
+        max_len: int = 6,
+        exclude: frozenset[tuple[str, str]] | None = None,
+    ):
         self.condition = condition
         self.max_len = max_len
         key_condition = "notone" if condition == "mixed" else condition
         self._key_condition = key_condition
+        if exclude is None:
+            exclude = VARIANT_READINGS if condition == "mixed" else frozenset()
+        self.exclude = exclude
         index: dict[tuple[str, ...], dict[str, int]] = defaultdict(dict)
         # Full readings of every phrase, for exact matching and consistency checks.
         self.full_readings: dict[str, set[tuple[str, ...]]] = defaultdict(set)
@@ -113,7 +149,10 @@ class Lexicon:
         hits = self.index.get(self.key(syllables), [])
         if self.condition == "mixed" and any(has_tone(s) for s in syllables):
             hits = [
-                (p, f) for p, f in hits if any(self._reading_ok(r, syllables) for r in self.full_readings[p])
+                (p, f)
+                for p, f in hits
+                if not (self.exclude and uses_variant(p, syllables, self.exclude))
+                and any(self._reading_ok(r, syllables) for r in self.full_readings[p])
             ]
         hits = hits[:limit] if limit else hits
         if len(self._span_cache) > 20_000:
@@ -129,6 +168,8 @@ class Lexicon:
         readings = self.full_readings.get(phrase)
         if not readings:
             return None
+        if self.exclude and len(phrase) == len(syllables) and uses_variant(phrase, syllables, self.exclude):
+            return False
         return any(len(r) == len(syllables) and self._reading_ok(r, syllables) for r in readings)
 
     def edges(self, syllables: list[str], single_limit: int | None = None):
