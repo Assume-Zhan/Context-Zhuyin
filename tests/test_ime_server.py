@@ -47,6 +47,15 @@ def server(tmp_path_factory, engine):
     return path
 
 
+@pytest.fixture(autouse=True)
+def learning(request):
+    """Every test runs with learning on, as the server does, from an empty store."""
+    if "engine" in request.fixturenames:
+        from zhuyin_ime.userstore import UserStore
+
+        request.getfixturevalue("engine").user = UserStore()
+
+
 def test_typing_over_socket_and_push(server):
     from zhuyin_ime.client import ServerClient
 
@@ -146,3 +155,18 @@ def test_pool_candidates_keep_the_picked_phrases(engine):
     syllables = ["ㄉㄢˋ", "ㄨㄛˇ"]
     assert rr.choose("", ["彈我"], syllables, ((0, 1, "彈"),))[1] == "彈喔"
     assert rr.choose("", ["彈我"], syllables)[1] == "但我"
+
+
+def test_an_error_keeps_the_connection(server, monkeypatch):
+    """Without a reply the front end would pass the key to the application."""
+    from zhuyin_ime.client import ServerClient
+    from zhuyin_ime.session import Session
+
+    c = ServerClient(server, timeout=5)
+    c.key(char="s")
+    with monkeypatch.context() as m:
+        m.setattr(Session, "process_key", lambda *a: 1 / 0)
+        assert c.key(name="Return")["handled"]
+    for ch in "su3cl3":
+        st = c.key(char=ch)
+    assert st["preedit"] == "你好"

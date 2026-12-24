@@ -29,7 +29,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from zhuyin_rescore.textproc import HAN_CHAR
-from zhuyin_rescore.zhuyin import has_tone, strip_tone
+from zhuyin_rescore.zhuyin import SYMBOLS, has_tone, strip_tone
 
 MAX_ENTRIES = 5000
 MAX_PHRASE = 6
@@ -184,6 +184,8 @@ class UserStore:
         fresh = {}
         for i in range(len(text)):
             for j in range(i + 1, min(len(text), i + MAX_PHRASE) + 1):
+                if syllables[j - 1][0] not in SYMBOLS:
+                    break  # punctuation or English text
                 for entry in self.index.get(tuple(strip_tone(s) for s in syllables[i:j]), ()):
                     phrase, reading, place = entry
                     here = phrase == text[i:j] and reading == tuple(syllables[i:j])

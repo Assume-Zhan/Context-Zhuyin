@@ -15,6 +15,7 @@ long as that segment has not changed in the meantime.
 
 from __future__ import annotations
 
+import traceback
 from collections import deque
 from dataclasses import asdict, dataclass, field
 
@@ -247,7 +248,10 @@ class Session:
         """Commit the preedit. The history continues across commits, Enter
         included: text committed early is the context of what follows."""
         text = self._text() if self.syllables else ""
-        self._learn(text)
+        try:
+            self._learn(text)
+        except Exception:  # learning must never cost the user the text
+            traceback.print_exc()
         self.history = (self.history + text)[-HISTORY_CHARS:]
         self.syllables, self.locks, self.cursor = [], {}, 0
         self.composer.clear()
@@ -399,7 +403,10 @@ class Session:
     def process_key(self, key: Key) -> State:
         table = CTRL_PUNCTUATION if key.ctrl else PUNCTUATION
         mark = "" if key.alt or key.english else table.get(key.char, "")
-        if (key.ctrl or key.alt) and not mark:
+        # Ctrl may still be down from Ctrl+, when Enter follows quickly; the
+        # application would take Ctrl+Enter as "send" and miss the preedit.
+        enter = key.name == "Return" and not key.alt and self._busy()
+        if (key.ctrl or key.alt) and not mark and not enter:
             return State(handled=False, preedit=self._state().preedit, version=self.version)
         if self.cand_items:
             return self._candidate_key(key)

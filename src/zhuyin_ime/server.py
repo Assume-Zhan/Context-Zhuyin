@@ -22,6 +22,7 @@ import os
 import socket
 import threading
 import time
+import traceback
 from collections import Counter, deque
 from pathlib import Path
 
@@ -279,7 +280,15 @@ class Connection:
                         msg = json.loads(line)
                     except ValueError:
                         continue
-                    st = self.handle(msg)
+                    try:
+                        st = self.handle(msg)
+                    except Exception:
+                        # Keep the connection: without a reply the front end
+                        # would hand the key (an Enter, say) to the application.
+                        traceback.print_exc()
+                        with self.lock:
+                            st = self.session.reset()
+                            self.stamp(st)
                     if isinstance(st, dict):
                         self.send({"op": "stats", "id": msg.get("id"), **st})
                     else:

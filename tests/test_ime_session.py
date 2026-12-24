@@ -47,6 +47,15 @@ def engine():
     return Engine(Lexicon(entries, "mixed"), CharNgram.load(NGRAM))
 
 
+@pytest.fixture(autouse=True)
+def learning(request):
+    """Every test runs with learning on, as the server does, from an empty store."""
+    if "engine" in request.fixturenames:
+        from zhuyin_ime.userstore import UserStore
+
+        request.getfixturevalue("engine").user = UserStore()
+
+
 def type_keys(session, keys: str):
     from zhuyin_ime.session import Key
 
@@ -415,3 +424,43 @@ def test_reranker_never_changes_a_picked_phrase(engine):
         key = s.rerank_request()[0]
         assert s.apply_choice(key, "但我") is None
         assert s.text[0] == picked
+
+
+@pytest.mark.parametrize("pick", [False, True])
+@pytest.mark.parametrize(
+    "keys, mark",
+    [
+        ([{"char": "<", "shift": True}], "，"),
+        ([{"char": ",", "ctrl": True}], "，"),
+        ([{"char": ",", "english": True}], ","),
+        ([{"char": c, "english": True} for c in "ok"], "ok"),
+    ],
+)
+@pytest.mark.parametrize("ctrl", [False, True])
+def test_enter_after_a_mark_commits(engine, pick, keys, mark, ctrl):
+    """Enter after punctuation or English text is ours, also while Ctrl is
+    still down from Ctrl+comma: passed on, it would send the message."""
+    from zhuyin_ime.session import Key
+
+    engine.user.learn([("你好", ("ㄋㄧˇ", "ㄏㄠˇ"), "")])
+    s = engine.new_session()
+    type_keys(s, "su3cl3")
+    if pick:
+        s.process_key(Key(name="Down"))
+        s.process_key(Key(char="1"))
+    for k in keys:
+        s.process_key(Key(**k))
+    st = s.process_key(Key(name="Return", ctrl=ctrl))
+    assert st.handled and st.commit == "你好" + mark and not st.preedit
+    s.process_key(Key(**keys[0]))  # a mark on its own; English goes straight to the application
+    assert s.process_key(Key(name="Return")).handled is (mark == "，")
+    assert not s.process_key(Key(name="Return", ctrl=ctrl)).handled  # nothing left: for the application
+
+
+def test_a_learning_error_does_not_lose_the_text(engine, monkeypatch):
+    from zhuyin_ime.session import Key
+
+    monkeypatch.setattr(engine.user, "used", lambda *a: 1 / 0)
+    s = engine.new_session()
+    type_keys(s, "su3cl3")
+    assert s.process_key(Key(name="Return")).commit == "你好"
