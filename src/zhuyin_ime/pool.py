@@ -103,11 +103,12 @@ class PoolBuilder:
         return TONED_WITH_CHEWING, pool
 
 
-def fuse(lm: list[float], ngram: list[float], weights: Fusion) -> int:
-    """Index of the best candidate under the fusion score."""
+def fuse(lm: list[float], ngram: list[float], weights: Fusion, side: list[float] | None = None) -> int:
+    """Index of the best candidate under the fusion score. side: what the
+    character models cannot see (readings, learned phrases), added as is."""
     best, best_s = 0, float("-inf")
     for i, (x, g) in enumerate(zip(lm, ngram, strict=True)):
-        s = x + weights.a * g - weights.beta * (i > 0) - weights.mu * i
+        s = x + weights.a * g - weights.beta * (i > 0) - weights.mu * i + (side[i] if side else 0.0)
         if s > best_s:
             best, best_s = i, s
     return best

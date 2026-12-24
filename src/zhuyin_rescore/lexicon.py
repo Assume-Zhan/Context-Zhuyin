@@ -40,6 +40,13 @@ VARIANT_READINGS: frozenset[tuple[str, str]] = frozenset(
 )
 
 
+# Weight of a dictionary phrase in the reading statistics besides its frequency,
+# so the many phrases listed with frequency 0 still count as evidence.
+READING_BASE = 1.0
+# Share of the probability kept for readings the dictionary rarely shows.
+READING_FLOOR = 0.01
+
+
 @dataclass(frozen=True)
 class Entry:
     phrase: str
@@ -126,9 +133,53 @@ class Lexicon:
             bucket[e.phrase] = max(bucket.get(e.phrase, 0), e.freq)
             readings = self.full_readings[e.phrase]
             readings[e.full] = max(readings.get(e.full, 0), e.freq)
+        self.char_readings = self._char_readings() if condition == "mixed" else {}
+        self._logp_cache: dict[tuple[str, tuple[str, ...], float], float] = {}
         # Sort each bucket by frequency, most frequent first.
         self.index = {k: sorted(v.items(), key=lambda kv: -kv[1]) for k, v in index.items()}
         self._span_cache: dict[tuple[tuple[str, ...], int | None], list[tuple[str, int]]] = {}
+
+    def _char_readings(self) -> dict[str, dict[str, float]]:
+        """Share of each reading of a character over the dictionary phrases
+        that contain it. Single character entries only add the base weight:
+        their frequencies are shared by groups of homophones."""
+        counts: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
+        for phrase, readings in self.full_readings.items():
+            for reading, freq in readings.items():
+                weight = READING_BASE + (freq if len(phrase) > 1 else 0)
+                for c, r in zip(phrase, reading, strict=True):
+                    counts[c][r] += weight
+        return {c: {r: n / sum(rs.values()) for r, n in rs.items()} for c, rs in counts.items()}
+
+    def reading_logp(self, phrase: str, syllables: tuple[str, ...], tone1_penalty: float = 0.0) -> float:
+        """log P(typed reading | phrase), for scores that only see characters.
+
+        Without it a character typed with one of its rare readings gets the
+        probability of all its uses. A syllable typed without a tone matches
+        any tone; tone1_penalty is taken off for each such syllable that is
+        read with a marked tone, for users who do type tones (they mean
+        tone 1). A character without a matching reading gets the floor."""
+        key = (phrase, syllables, tone1_penalty)
+        hit = self._logp_cache.get(key)
+        if hit is not None:
+            return hit
+        if len(phrase) == 1:
+            shares = {(r,): p for r, p in self.char_readings.get(phrase, {}).items()}
+        else:
+            readings = self.full_readings.get(phrase, {})
+            total = sum(readings.values()) + READING_BASE * len(readings)
+            shares = {r: (f + READING_BASE) / total for r, f in readings.items()}
+        p = 0.0
+        for reading, share in shares.items():
+            if not self.typed_as(reading, syllables):
+                continue
+            n = sum(has_tone(r) and not has_tone(s) for r, s in zip(reading, syllables, strict=True))
+            p += share * math.exp(-tone1_penalty * n)
+        out = math.log(READING_FLOOR + (1 - READING_FLOOR) * p)
+        if len(self._logp_cache) > 100_000:
+            self._logp_cache.clear()
+        self._logp_cache[key] = out
+        return out
 
     def key(self, syllables: list[str] | tuple[str, ...]) -> tuple[str, ...]:
         if self.condition == "mixed":
@@ -139,6 +190,10 @@ class Lexicon:
         if self.condition == "mixed":
             return all(r == s for r, s in zip(full, syllables, strict=True) if has_tone(s))
         return tuple(derive_condition(list(full), self.condition)) == syllables
+
+    def typed_as(self, reading: tuple[str, ...], syllables: tuple[str, ...]) -> bool:
+        """True if a full reading matches the typed syllables."""
+        return self.key(reading) == self.key(syllables) and self._reading_ok(reading, syllables)
 
     def lookup(self, key: tuple[str, ...], limit: int | None = None) -> list[tuple[str, int]]:
         hits = self.index.get(key, [])

@@ -211,7 +211,8 @@ def test_insert_shifts_locks_after_the_cursor(engine):
     assert s.locks == {(1, 3): "明天"} and st.preedit.endswith("明天") and st.cursor == 1
     s.process_key(Key(name="Right"))  # inside the locked phrase
     type_keys(s, "y94")
-    assert s.locks == {} and len(s.syllables) == 4 and s.cursor == 3
+    # The picked characters stay picked on both sides of the new one.
+    assert s.locks == {(1, 2): "明", (3, 4): "天"} and len(s.syllables) == 4 and s.cursor == 3
 
 
 def test_candidate_window_locks_choice(engine):
@@ -397,3 +398,20 @@ def test_rerank_choice_outside_kbest_and_rejected_choices(engine):
     assert other not in {d.text for d in kbest}
     st = s.apply_choice(key, other)
     assert st is not None and st.preedit == other
+
+
+def test_reranker_never_changes_a_picked_phrase(engine):
+    from zhuyin_ime.session import Key
+
+    s = engine.new_session()
+    type_syllables(s, ["ㄉㄢˋ", "ㄨㄛˇ"])
+    for picked in ("彈", "蛋", "彈"):  # also when picked again
+        s.process_key(Key(name="Home"))
+        st = s.process_key(Key(name="Down"))
+        while picked not in st.candidates:
+            st = s.process_key(Key(name="Page_Down"))
+        st = s.process_key(Key(char=str(st.candidates.index(picked) + 1)))
+        assert st.preedit[0] == picked
+        key = s.rerank_request()[0]
+        assert s.apply_choice(key, "但我") is None
+        assert s.text[0] == picked

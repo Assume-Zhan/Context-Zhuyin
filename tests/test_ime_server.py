@@ -132,3 +132,17 @@ def test_context_cache_follows_every_history_change(engine):
     n = len(rec.warmed)
     conn.handle({"op": "key", "name": "BackSpace"})  # deleted in the application: no warm up
     assert conn.session.history == "我\n" and len(rec.warmed) == n
+
+
+def test_pool_candidates_keep_the_picked_phrases(engine):
+    from zhuyin_ime.pool import FUSION_PRESETS, PoolBuilder
+    from zhuyin_ime.server import Reranker
+
+    class ChewingPool(PoolBuilder):
+        def build(self, decoder_texts, syllables):
+            return "toned+chewing", decoder_texts + ["但我", "彈喔"]  # n-best that ignores the pick
+
+    rr = Reranker(PreferSecond(), engine, ChewingPool(), FUSION_PRESETS["qwen"])
+    syllables = ["ㄉㄢˋ", "ㄨㄛˇ"]
+    assert rr.choose("", ["彈我"], syllables, ((0, 1, "彈"),))[1] == "彈喔"
+    assert rr.choose("", ["彈我"], syllables)[1] == "但我"

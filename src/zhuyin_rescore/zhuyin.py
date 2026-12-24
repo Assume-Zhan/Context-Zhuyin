@@ -9,6 +9,7 @@ front (as printed in dictionaries).
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 
 INITIALS = "ㄅㄆㄇㄈㄉㄊㄋㄌㄍㄎㄏㄐㄑㄒㄓㄔㄕㄖㄗㄘㄙ"
 MEDIALS = "ㄧㄨㄩ"
@@ -115,6 +116,7 @@ def normalize(s: str) -> str:
     return parse_syllable(s).text
 
 
+@lru_cache(maxsize=8192)
 def strip_tone(s: str) -> str:
     syl = parse_syllable(s)
     return syl.initial + syl.medial + syl.rime

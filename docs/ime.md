@@ -195,7 +195,7 @@ desktop input source settings and ibus-daemon starts it on demand.
 | `6` `3` `4` `7` | finish the syllable with tone 2, 3, 4, neutral |
 | Space | finish the syllable without a tone (matches any tone); with nothing being composed, open the candidate window |
 | Down | open the candidate window at the cursor (at the end: phrases ending there, before any trailing punctuation) |
-| `1` to `9` | pick a candidate; the choice is locked for later conversions |
+| `1` to `9` | pick a candidate; nothing but another pick or an edit changes it, and it is learned on commit |
 | Down / Up (window open) | move the highlight; past the last or first item, turn the page |
 | Enter (window open) | pick the highlighted candidate |
 | Space, Page Down / Page Up | next / previous candidate page |
@@ -280,8 +280,53 @@ come from g2pW, so it cannot show a cost for readings g2pW never produces;
 that is why the variant table only lists what has been seen to go wrong.
 Lexicon memory is unchanged (67 MB).
 
+## Readings
+
+The n-gram and the reranker only see characters, so a character typed with
+one of its rare readings used to score like its common one. Three general
+terms (no word lists) correct this, in the decoder and in the reranker's
+fusion (`IME_WEIGHTS` in `src/zhuyin_ime/session.py`):
+
+- `reading`: log P(typed reading | phrase), from the dictionary's phrase
+  frequencies (for a character: over all phrases that contain it);
+- `tone1`: a penalty for reading an unmarked syllable with a marked tone when
+  the user types tones (Space then means tone 1); toneless typing is unchanged;
+- `fresh`: text typed right after a commit may start a new clause instead of
+  continuing the last one, at this cost.
+
+Dev CER of the decoder 1-best (`scripts/tune_ime_decoder.py`, 1,000 clauses
+of news and Common Voice not used for tuning, counts n-gram, tone1 3):
+
+| | toned | toneless | after a commit without punctuation | rest of a clause after a commit |
+| --- | --- | --- | --- | --- |
+| before | 3.15% | 6.03% | 3.41% | 2.96% |
+| reading 1, tone1 3, fresh 1 to 3 | 2.13% | 5.62% | 2.01 to 2.17% | 2.18 to 2.25% |
+
+The default is `fresh` 2. With the Qwen reranker (140 of these clauses, on
+the CPU): 1.08% -> 0.50% toned, 4.08% -> 3.75% toneless. Key latency did not
+change. These sets (`scripts/build_dict_dev.py`) take their readings from the
+same dictionary as the IME, since the g2pW model could not be downloaded, so
+the gains are optimistic and not comparable with the tables above; the
+6,000 clause benchmark has not been rerun with these terms.
+
+## Learning
+
+Phrases picked by hand are learned when they are committed: the phrase, a run
+of adjacent picks as one phrase (names), and a lone character together with
+the one before it. They get a bonus in the decoder and the fusion and come
+first in the candidate window. Picking another phrase for the same reading
+halves the old one. A phrase usually sticks after one pick; a single
+character moves the score less, since it has many homophones. Text that was
+only accepted is not learned.
+
+The store is `outputs/user/picks.json` (`--user-store`; empty turns learning
+off): phrases with readings and counts, never sentences, readable by the
+owner only. Delete it with the server stopped to forget everything.
+Collateral check: with ten common homophones learned, decoder CER on 600 other
+clauses rises from 1.91% to 2.06% (one pick each) and 2.30% (ten picks each).
+
 ## Limitations (next steps)
 
-- Only the Dai Chien layout; no user dictionary or learning yet.
+- Only the Dai Chien layout.
 - No initials only (abbreviated) input mode.
 - Fcitx5 front end not written; the server protocol is framework independent.

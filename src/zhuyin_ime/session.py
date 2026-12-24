@@ -15,13 +15,15 @@ long as that segment has not changed in the meantime.
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import asdict, dataclass, field
 
 from zhuyin_ime.composer import TONE_KEYS, Composer
-from zhuyin_rescore.beam import BeamDecoder, Decoded, Weights
+from zhuyin_ime.userstore import MAX_PHRASE, UserStore
+from zhuyin_rescore.beam import BeamDecoder, Decoded, Weights, keeps_locks
 from zhuyin_rescore.lexicon import Lexicon
 from zhuyin_rescore.ngram import CharNgram
-from zhuyin_rescore.zhuyin import SYMBOLS
+from zhuyin_rescore.zhuyin import SYMBOLS, has_tone
 
 # Shifted or unused keys that type full width punctuation.
 PUNCTUATION = {
@@ -34,6 +36,11 @@ CTRL_PUNCTUATION = {",": "，", ".": "。", ";": "；", **PUNCTUATION}
 PAGE_SIZE = 9
 HISTORY_CHARS = 200
 MAX_SYLLABLES = 40
+# A segment that extends one with a reranked text keeps that text as its
+# prefix unless the decoder now prefers another by more than this.
+KEEP_MARGIN = 3.0
+# Tuned with scripts/tune_ime_decoder.py (docs/ime.md, Readings).
+IME_WEIGHTS = Weights(prior=0.3, edge=-1.0, mismatch=-3.0, reading=1.0, tone1=3.0, fresh=2.0)
 
 
 @dataclass
@@ -59,6 +66,7 @@ class State:
     page: int = 0
     pages: int = 0
     version: int = 0
+    seq: int = 0  # set by the server: order in which the states were made
 
     def to_json(self) -> dict:
         return asdict(self)
@@ -71,6 +79,7 @@ class Segment:
     kbest: list[Decoded]
     chosen: str | None = None  # the reranker's choice, may come from outside kbest
     seen: bool = False  # already scored by the reranker
+    toned: bool = False  # decoded as typed with tone marks
 
     def text(self) -> str:
         """The candidate shown in the preedit."""
@@ -94,14 +103,17 @@ class Engine:
         weights: Weights | None = None,
         beam: int = 32,
         k: int = 30,
+        user: UserStore | None = None,
     ):
+        """user: phrases learned from picks; None turns learning off."""
         if lexicon.condition != "mixed":
             raise ValueError("the IME needs a lexicon built with condition='mixed'")
         self.lexicon = lexicon
         self.ngram = ngram
-        self.weights = weights or Weights(prior=0.3, edge=-1.0, mismatch=-3.0)
+        self.weights = weights or IME_WEIGHTS
         self.beam = beam
         self.k = k
+        self.user = user
 
     def valid_syllable(self, syllable: str) -> bool:
         return bool(self.lexicon.lookup_span((syllable,), 1))
@@ -113,7 +125,11 @@ class Engine:
 class Session:
     def __init__(self, engine: Engine):
         self.engine = engine
-        self.decoder = BeamDecoder(engine.lexicon, engine.ngram, beam=engine.beam, weights=engine.weights)
+        self.decoder = BeamDecoder(
+            engine.lexicon, engine.ngram, beam=engine.beam, weights=engine.weights, user=engine.user
+        )
+        # Whether the last syllables were typed with a tone mark.
+        self.tone_habit: deque[bool] = deque(maxlen=40)
         self.composer = Composer(is_valid=engine.valid_syllable)
         # Syllables, plus the punctuation marks typed between them (one
         # preedit character each, so positions index both).
@@ -158,9 +174,11 @@ class Session:
                 key = (context, tuple(syls), locks)
                 seg = self.segments.get(key)
                 if seg is None:
-                    seg = Segment(
-                        self.decoder.decode(syls, history=context, k=self.engine.k, locks=list(locks))
+                    toned = self._types_tones(syls)
+                    kbest = self.decoder.decode(
+                        syls, history=context, k=self.engine.k, locks=list(locks), toned=toned
                     )
+                    seg = Segment(kbest, chosen=self._carry(syls, locks, kbest, len(keys)), toned=toned)
                 segments[key] = seg
                 keys.append(key)
                 text += seg.text() or "".join(key[1])
@@ -168,6 +186,39 @@ class Session:
                 text += self.syllables[i]
             start = i + 1
         self.segments, self.segment_keys, self.text = segments, keys, text
+
+    def _types_tones(self, syllables: list[str]) -> bool:
+        """Whether unmarked syllables here mean tone 1: the segment has its
+        share of tone marks, or is too short to tell and the user typed them
+        so far (about a quarter of all syllables are tone 1)."""
+        marks = sum(has_tone(s) for s in syllables)
+        if marks or len(syllables) > 3:
+            return marks * 3 >= len(syllables)
+        return len(self.tone_habit) >= 8 and sum(self.tone_habit) * 2 >= len(self.tone_habit)
+
+    def _carry(self, syllables: list[str], locks: tuple, kbest: list[Decoded], index: int) -> str | None:
+        """Text to keep from the segment that was here before the last key,
+        so that a reranked choice does not flip back to the decoder's until
+        the reranker has run again."""
+        if index >= len(self.segment_keys) or not kbest:
+            return None
+        old_key = self.segment_keys[index]
+        old = self.segments.get(old_key)
+        n = len(old_key[1])
+        if old is None or old.chosen is None or list(old_key[1]) != syllables[:n]:
+            return None
+        text = old.chosen
+        for s, e, phrase in locks:
+            if e <= n:
+                text = text[:s] + phrase + text[e:]
+        if n == len(syllables):
+            return text  # only a pick or the text before it changed
+        for d in kbest:
+            if d.score < kbest[0].score - KEEP_MARGIN:
+                break
+            if d.text.startswith(text):
+                return d.text
+        return None
 
     def _state(self, handled: bool = True, commit: str = "") -> State:
         text = self._text() if self.syllables else ""
@@ -187,11 +238,37 @@ class Session:
         included: text committed early is the context of what follows."""
         text = self._text() if self.syllables else ""
         self.history = (self.history + text)[-HISTORY_CHARS:]
+        self._learn(text)
         self.syllables, self.locks, self.cursor = [], {}, 0
         self.composer.clear()
         self.cand_items = []
         self._decode()
         return text
+
+    def _learn(self, text: str) -> None:
+        """Remember the picks in the committed text. Adjacent picks (a name
+        picked character by character) are one phrase; its single characters
+        say nothing on their own. A lone character is also learned with the
+        one before it, which tells homophones apart."""
+        if self.engine.user is None or not self.locks:
+            return
+        runs: list[list[tuple[int, int]]] = []
+        for span in sorted(self.locks):
+            if runs and runs[-1][-1][1] == span[0]:
+                runs[-1].append(span)
+            else:
+                runs.append([span])
+        found = set()
+        for run in runs:
+            start, end = run[0][0], run[-1][1]
+            if len(run) == 1 or end - start > MAX_PHRASE:
+                found.update(run)
+            else:
+                found.add((start, end))
+                found.update((s, e) for s, e in run if e - s > 1)
+            if end - start == 1 and start > 0 and not is_literal(self.syllables[start - 1]):
+                found.add((start - 1, end))
+        self.engine.user.learn([(text[s:e], tuple(self.syllables[s:e])) for s, e in sorted(found)])
 
     def _end_line(self) -> None:
         """Record a boundary in the history: Enter with nothing to commit
@@ -232,19 +309,45 @@ class Session:
             spans = [(end - length, end) for length in range(min(6, end - start), 0, -1)]
         items, seen = [], set()
         for s, e in spans:
-            for phrase, _ in self.engine.lexicon.lookup_span(tuple(self.syllables[s:e])):
+            for phrase in self._span_candidates(tuple(self.syllables[s:e])):
                 if (s, e, phrase) not in seen:
                     seen.add((s, e, phrase))
                     items.append((s, e, phrase))
         self.cand_items, self.cand_page, self.cand_cursor = items, 0, 0
         return self._state()
 
+    def _span_candidates(self, span: tuple[str, ...]) -> list[str]:
+        """Learned phrases first, then the dictionary by frequency and reading."""
+        w = self.engine.weights
+        lex = self.engine.lexicon
+        learned = self.engine.user.bonuses(span) if self.engine.user is not None else {}
+        tone1 = w.tone1 if self._types_tones(list(span)) else 0.0
+
+        def rank(item: tuple[str, int]) -> float:
+            return -lex.log_prior(item[1]) - w.reading * lex.reading_logp(item[0], span, tone1)
+
+        hits = lex.lookup_span(span)
+        if w.reading:
+            hits = sorted(hits, key=rank)
+        first = sorted(learned, key=lambda p: -learned[p])
+        return first + [p for p, _ in hits if p not in learned]
+
+    def _drop_from_locks(self, start: int, end: int) -> None:
+        """Release start to end; what is left of a cut phrase stays picked."""
+        kept = {}
+        for (s, e), p in self.locks.items():
+            if s < min(e, start):
+                kept[(s, min(e, start))] = p[: min(e, start) - s]
+            if max(s, end) < e:
+                kept[(max(s, end), e)] = p[max(s, end) - s :]
+        self.locks = kept
+
     def _pick(self, index: int) -> State:
         pos = self.cand_page * PAGE_SIZE + index
         if pos >= len(self.cand_items):
             return self._state()
         s, e, phrase = self.cand_items[pos]
-        self.locks = {span: p for span, p in self.locks.items() if span[1] <= s or span[0] >= e}
+        self._drop_from_locks(s, e)
         self.locks[(s, e)] = phrase
         self.cursor = min(e, len(self.syllables))
         self.cand_items = []
@@ -362,6 +465,7 @@ class Session:
         if syl is None:
             return self._state()  # not a valid syllable: keep composing
         self._insert(syl)
+        self.tone_habit.append(has_tone(syl))
         commit = ""
         if len(self.syllables) > MAX_SYLLABLES:
             commit = self._commit_all()
@@ -386,9 +490,10 @@ class Session:
 
     def _insert(self, token: str) -> None:
         """Insert a syllable or literal at the cursor and move the cursor past
-        it. Locked phrases after it shift; a locked phrase it splits is dropped."""
+        it. Locked phrases after it shift; one it splits stays locked in two parts."""
         index = self.cursor
         self.syllables.insert(index, token)
+        self._drop_from_locks(index, index)
         shifted = {}
         for (s, e), p in self.locks.items():
             if e <= index:
@@ -400,6 +505,7 @@ class Session:
 
     def _remove_syllable(self, index: int) -> None:
         del self.syllables[index]
+        self._drop_from_locks(index, index + 1)
         shifted = {}
         for (s, e), p in self.locks.items():
             if e <= index:
@@ -447,19 +553,25 @@ class Session:
         for key in self.segment_keys:
             seg = self.segments[key]
             if not seg.seen and len(seg.kbest) >= 2:
-                return key, key[0], list(seg.kbest), list(key[1])
+                kbest = list(seg.kbest)
+                if seg.chosen is not None:  # kept from before: the text to beat
+                    kbest = [Decoded(seg.chosen, kbest[0].score, [])] + [
+                        d for d in kbest if d.text != seg.chosen
+                    ]
+                return key, key[0], kbest, list(key[1])
         return None
 
     def apply_choice(self, key: tuple, text: str) -> State | None:
         """Show the reranker's choice for the segment with this key; None if
-        it is stale, already scored, or the shown text did not change. Later
+        it is stale, already scored, changes a phrase the user picked, or the
+        shown text did not change. Later
         segments are decoded again with the new text as context, but the
         version stays: the typed input is the same."""
         seg = self.segments.get(key)
         if seg is None or seg.seen:
             return None
         seg.seen = True  # also on a rejected choice, or rerank_request would return it again
-        if len(text) != len(key[1]) or text == seg.text():
+        if len(text) != len(key[1]) or text == seg.text() or not keeps_locks(text, key[2]):
             return None
         seg.chosen = text
         self._rebuild()

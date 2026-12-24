@@ -82,6 +82,7 @@ class ZhuyinLmEngine(IBus.Engine):
         self.table.set_orientation(IBus.Orientation.VERTICAL)
         self.watch_id = 0
         self.version = 0
+        self.seq = 0
         self.busy = False  # the last state had a preedit or candidates
         self.shift_down_at = 0.0
         self.mode_prop = IBus.Property(
@@ -105,6 +106,7 @@ class ZhuyinLmEngine(IBus.Engine):
             self.client.connect()
         except OSError:
             return False
+        self.version = self.seq = 0  # a new session counts from the start
         events = GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR
         fd = self.client.fileno()
         self.watch_id = GLib.io_add_watch(fd, GLib.PRIORITY_DEFAULT, events, self._on_readable)
@@ -132,7 +134,7 @@ class ZhuyinLmEngine(IBus.Engine):
 
     def _apply_pushes(self) -> None:
         for push in self.client.take_pushes():
-            if push.get("version", 0) >= self.version:
+            if push.get("version", 0) >= self.version and push.get("seq", self.seq) >= self.seq:
                 self._apply(push)
 
     # ---------------------------------------------------------------- drawing
@@ -140,6 +142,7 @@ class ZhuyinLmEngine(IBus.Engine):
         if st.get("op") != "state":
             return  # e.g. a stats reply; nothing to draw
         self.version = max(self.version, st.get("version", 0))
+        self.seq = max(self.seq, st.get("seq", 0))
         self.busy = bool(st.get("preedit") or st.get("candidates"))
         if st.get("commit"):
             self.commit_text(IBus.Text.new_from_string(st["commit"]))

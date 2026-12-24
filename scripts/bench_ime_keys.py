@@ -72,7 +72,7 @@ def main() -> None:
     args = ap.parse_args()
 
     sock = os.path.join(tempfile.mkdtemp(), "ime.sock")
-    cmd = [sys.executable, "-m", "zhuyin_ime.server", "--socket", sock, "--nice", "0"]
+    cmd = [sys.executable, "-m", "zhuyin_ime.server", "--socket", sock, "--nice", "0", "--user-store", ""]
     cmd += args.server_args.split()
     server = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
