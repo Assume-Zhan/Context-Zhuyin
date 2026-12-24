@@ -2,27 +2,78 @@ import pytest
 
 from zhuyin_ime.userstore import UserStore
 
+DAN = ("ㄉㄢˋ",)
+
+
+def bonus(store, phrase, reading, left=""):
+    learned = store.matches(reading).get(phrase)
+    return learned.bonus(left) if learned else 0.0
+
 
 def test_store_survives_a_restart_and_is_private(tmp_path):
     path = tmp_path / "user" / "picks.json"
     store = UserStore(path)
-    store.learn([("但", ("ㄉㄢˋ",))])
+    store.learn([("但", DAN, "這是一個不錯的東西")])
     again = UserStore(path)
-    assert again.bonuses(("ㄉㄢˋ",)) == store.bonuses(("ㄉㄢˋ",)) != {}
-    assert again.bonuses(("ㄉㄢ",)) and not again.bonuses(("ㄉㄢˇ",))  # no tone typed: any tone
+    assert (
+        bonus(again, "但", DAN, "東西") == pytest.approx(bonus(store, "但", DAN, "東西"), 0.01)
+        and again.counts
+    )
+    assert again.matches(("ㄉㄢ",)) and not again.matches(("ㄉㄢˇ",))  # no tone typed: any tone
     assert path.stat().st_mode & 0o077 == 0
+    assert "東西" in path.read_text() and "的東" not in path.read_text()  # two characters, no more
 
 
 def test_repeated_picks_grow_and_a_changed_mind_wins():
     store = UserStore()
     r = ("ㄍㄨㄥ", "ㄕˋ")
-    store.learn([("公式", r)])
-    once = store.bonuses(r)["公式"]
-    store.learn([("公式", r)])
-    assert store.bonuses(r)["公式"] > once
-    store.learn([("公事", r)])
-    store.learn([("公事", r)])
-    assert store.bonuses(r)["公事"] > store.bonuses(r)["公式"]
+    store.learn([("公式", r, "")])
+    once = bonus(store, "公式", r)
+    store.learn([("公式", r, "")])
+    assert bonus(store, "公式", r) > once
+    store.learn([("公事", r, "")])
+    store.learn([("公事", r, "")])
+    assert bonus(store, "公事", r) > bonus(store, "公式", r)
+
+
+def test_a_character_is_learned_for_its_place():
+    store = UserStore()
+    for _ in range(5):
+        store.learn([("淡", DAN, "顏色")])
+    assert bonus(store, "淡", DAN, "這顏色") > bonus(store, "淡", DAN, "角色") > 0  # same two, same one
+    assert bonus(store, "淡", DAN, "雞") == bonus(store, "淡", DAN, "") == 0
+    store.learn([("但", DAN, "顏色")])  # one pick changes a mind, but only here
+    assert bonus(store, "但", DAN, "顏色") > bonus(store, "淡", DAN, "顏色")
+    # Picked in several places: a habit, unless another character is as common.
+    for left in ("天空", "味道", "口味"):
+        store.learn([("淡", DAN, left)])
+    assert bonus(store, "淡", DAN, "雞") > 0
+    for left in ("可是", "不錯", "很好"):
+        store.learn([("但", DAN, left)])
+    assert bonus(store, "淡", DAN, "雞") == 0
+
+
+def test_picks_fade_unless_still_used():
+    now = [0.0]
+    store = UserStore(clock=lambda: now[0])
+    r = ("ㄧˋ", "ㄧˋ")
+    store.learn([("異議", r, "")])
+    first = bonus(store, "異議", r)
+    now[0] = 30 * 86400.0
+    assert 0.6 * first < bonus(store, "異議", r) < first
+    store.used("有異議", ["ㄧㄡˇ", *r])
+    assert bonus(store, "異議", r) == first
+    now[0] += 400 * 86400.0
+    store.learn([("但", DAN, "")])
+    assert not store.matches(r)
+
+
+def test_version_one_file_is_read(tmp_path):
+    path = tmp_path / "picks.json"
+    path.write_text('{"version": 1, "entries": [["但", ["ㄉㄢˋ"], 1.0], ["異議", ["ㄧˋ", "ㄧˋ"], 1.0]]}')
+    store = UserStore(path)
+    assert bonus(store, "但", DAN, "雞") > 0 and bonus(store, "異議", ("ㄧˋ", "ㄧˋ")) > 0
+    assert path.exists()
 
 
 def test_unreadable_store_is_kept_aside(tmp_path):
@@ -30,7 +81,7 @@ def test_unreadable_store_is_kept_aside(tmp_path):
     path.write_text("not json")
     store = UserStore(path)
     assert store.counts == {} and (tmp_path / "picks.bad").read_text() == "not json"
-    store.learn([("但", ("ㄉㄢˋ",))])
+    store.learn([("但", DAN, "")])
     assert UserStore(path).counts
 
 
@@ -155,3 +206,55 @@ def type_and_pick_last(s, key_type):
     for _ in range(index):
         s.process_key(key_type(name="Down"))
     return s.process_key(key_type(name="Return"))
+
+
+def test_a_picked_character_returns_in_its_place_only(engine):
+    """Also when the place was committed before: the text before comes from the history."""
+    from test_ime_session import type_syllables
+    from zhuyin_ime.session import Key
+
+    def typed_after(left):
+        s = engine.new_session()
+        s.history = left
+        return s, type_syllables(s, ["ㄗㄞˋ"]).preedit
+
+    plain = {left: typed_after(left)[1] for left in ("我們明天", "他說")}
+    s, shown = typed_after("我們明天")
+    other = "再" if shown == "在" else "在"
+    s.process_key(Key(name="Down"))
+    index = next(i for i, x in enumerate(s.cand_items) if x[2] == other)
+    for _ in range(index):
+        s.process_key(Key(name="Down"))
+    s.process_key(Key(name="Return"))
+    assert s.process_key(Key(name="Return")).commit == other
+    assert typed_after("我們明天")[1] == other
+    assert typed_after("他說")[1] == plain["他說"]
+
+
+def test_reranker_is_asked_only_when_unsure(shared):
+    from test_ime_session import type_syllables
+    from zhuyin_ime.session import Engine
+
+    engine = Engine(*shared, user=UserStore(), always_toned=True, gate_margin=5.0)
+    s = engine.new_session()
+    sure = ["ㄨㄛˇ", "ㄇㄣ˙", "ㄇㄧㄥˊ", "ㄊㄧㄢ"]
+    type_syllables(s, sure)
+    kbest = s.segments[s.segment_keys[0]].kbest
+    assert kbest[0].score - kbest[1].score >= 5.0
+    assert s.skip_confident() == 1 and s.rerank_request() is None
+    engine.user.learn([(kbest[0].text, tuple(sure), "")])  # the lead may now come from learning
+    s = engine.new_session()
+    type_syllables(s, sure)
+    assert s.skip_confident() == 0 and s.rerank_request() is not None
+    s = engine.new_session()
+    type_syllables(s, ["ㄊㄚ", "ㄗㄞˋ"])
+    assert s.skip_confident() == 0 and s.rerank_request() is not None
+
+
+def test_always_toned_reads_space_as_tone_one(shared):
+    from zhuyin_ime.pool import TONED, PoolBuilder
+    from zhuyin_ime.session import Engine
+
+    s = Engine(*shared, always_toned=True).new_session()
+    assert s._types_tones(["ㄊㄚ", "ㄕㄨㄛ", "ㄊㄚ", "ㄔ"])
+    assert PoolBuilder().build(["他說"], ["ㄊㄚ", "ㄕㄨㄛ"], toned=True)[0] == TONED

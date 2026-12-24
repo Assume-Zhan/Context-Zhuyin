@@ -89,9 +89,12 @@ class PoolBuilder:
         """True if a character of text is read as an excluded reading."""
         return uses_variant(text, syllables, self.exclude)
 
-    def build(self, decoder_texts: list[str], syllables: list[str]) -> tuple[str, list[str]]:
-        """Pool type and texts; the decoder's 1-best stays first."""
-        if not typed_with_tones(syllables):
+    def build(
+        self, decoder_texts: list[str], syllables: list[str], toned: bool = False
+    ) -> tuple[str, list[str]]:
+        """Pool type and texts; the decoder's 1-best stays first. toned: the
+        user types tones, also when few of these syllables carry a mark."""
+        if not (toned or typed_with_tones(syllables)):
             return OPEN, decoder_texts[: self.k]
         if self.chewing is None:
             return TONED, decoder_texts[: self.k]

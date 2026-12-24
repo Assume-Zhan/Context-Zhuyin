@@ -14,7 +14,8 @@ typed syllables (for example a common two character word assembled from
 single characters whose own readings fit, for an input that is not read as
 that word). The reading term is there because the n-gram only sees
 characters: without it a character typed with a rare reading scores like its
-common one. The user bonus comes from phrases the user picked before.
+common one. The user bonus comes from phrases the user picked before; it can
+depend on the text before the phrase, so it is added per hypothesis.
 
 With w.fresh set, the first character may either continue the history or
 start a new clause (at that cost), since users commit in the middle of a
@@ -80,11 +81,18 @@ def keeps_locks(text: str, locks: tuple[Lock, ...] | list[Lock]) -> bool:
 
 
 def side_score(
-    lexicon: Lexicon, weights: Weights, text: str, syllables: list[str], toned: bool = False, user=None
+    lexicon: Lexicon,
+    weights: Weights,
+    text: str,
+    syllables: list[str],
+    toned: bool = False,
+    user=None,
+    history: str = "",
 ) -> float:
     """What a character level score of text cannot see: its best
     segmentation under the prior, edge and reading weights, plus the bonus of
-    learned phrases. user has bonuses(syllables) -> {phrase: bonus}."""
+    learned phrases. user has matches(syllables) -> {phrase: learned}, where
+    learned.bonus(text before the phrase) is its bonus."""
     tone1 = weights.tone1 if toned else 0.0
     n = len(text)
     best = [0.0] + [float("-inf")] * n
@@ -99,7 +107,8 @@ def side_score(
                 if weights.prior:
                     freqs = [f for r, f in (readings or {}).items() if lexicon.typed_as(r, span)]
                     score += weights.prior * Lexicon.log_prior(max(freqs, default=0))
-            bonus = user.bonuses(span).get(phrase) if user is not None else None
+            learned = user.matches(span).get(phrase) if user is not None else None
+            bonus = learned.bonus(history + text[:i]) if learned is not None else 0.0
             if bonus:
                 if j - i > 1:
                     score = max(score, side_score(lexicon, weights, phrase, list(span), toned))
@@ -137,7 +146,8 @@ class BeamDecoder:
     # ------------------------------------------------------------------ lattice
     def _edges_ending_at(self, syllables: list[str], j: int, locks: tuple[Lock, ...], toned: bool = False):
         """Edges (start, phrase, freq, score, learned) that end at position j;
-        score is everything about the edge except the n-gram and the mismatches."""
+        score is everything about the edge except the n-gram, the mismatches
+        and the bonus of learned (None for a phrase that is not learned)."""
         w = self.weights
         tone1 = w.tone1 if toned else 0.0
         out = []
@@ -145,24 +155,24 @@ class BeamDecoder:
             i = j - length
             span = tuple(syllables[i:j])
             limit = self.single_limit if length == 1 else None
-            bonuses = self.user.bonuses(span) if self.user is not None else {}
+            matches = self.user.matches(span) if self.user is not None else {}
             for phrase, freq in self.lexicon.lookup_span(span, limit):
                 score = w.prior * Lexicon.log_prior(freq) + w.edge
                 if w.reading:
                     score += w.reading * self.lexicon.reading_logp(phrase, span, tone1)
-                if phrase not in bonuses:
-                    out.append((i, phrase, freq, score, False))
-            for phrase, bonus in bonuses.items():
+                if phrase not in matches:
+                    out.append((i, phrase, freq, score, None))
+            for phrase, learned in matches.items():
                 # Also phrases the dictionary does not list, scored like their
                 # best segmentation so that the bonus is a real advantage.
                 base = side_score(self.lexicon, w, phrase, list(span), toned)
-                out.append((i, phrase, 0, base + bonus, True))
+                out.append((i, phrase, 0, base, learned))
         for s, e, text in locks:
             # Locked span: only the locked phrase may cover it, and nothing may
             # straddle its boundaries.
             out = [x for x in out if not (x[0] < e and j > s) or (x[0] == s and j == e and x[1] == text)]
             if e == j and not any(x[0] == s and x[1] == text for x in out):
-                out.append((s, text, LOCK_FREQ, w.prior * Lexicon.log_prior(LOCK_FREQ) + w.edge, False))
+                out.append((s, text, LOCK_FREQ, w.prior * Lexicon.log_prior(LOCK_FREQ) + w.edge, None))
         return out
 
     def _mismatches(self, syllables: list[str], text: str, start: int) -> int:
@@ -186,10 +196,11 @@ class BeamDecoder:
         j: int,
         locks: tuple[Lock, ...],
         toned: bool = False,
+        history: str = "",
     ) -> list[Hyp]:
         w = self.weights
         per_group = self.beam * self.expand_factor
-        by_start: dict[int, list[tuple[str, int, float, bool]]] = {}
+        by_start: dict[int, list[tuple]] = {}
         for i, *edge in self._edges_ending_at(syllables, j, locks, toned):
             by_start.setdefault(i, []).append(tuple(edge))
         cand: list[tuple[float, Hyp, str, int, float, tuple[int, ...]]] = []
@@ -208,13 +219,18 @@ class BeamDecoder:
             ctx = hyp_ctx[hyp_idx]
             chars = edge_ids[edge_idx]
             static = np.array([x for _, _, x, _ in group])[edge_idx]
-            floor = np.array([LEARNED_FLOOR if g[3] else -np.inf for g in group])[edge_idx]
+            extra = np.zeros((len(hyps), len(group)))
+            for g, (*_, learned) in enumerate(group):
+                if learned is not None:
+                    extra[:, g] = [learned.bonus(history + h.text) for h in hyps]
+            extra = extra.ravel()  # same order as hyp_idx, edge_idx
+            floor = np.where(extra > 0, LEARNED_FLOOR, -np.inf)
             lp = np.zeros(m)
             for t in range(length):
                 lp += np.maximum(self.ngram.logp(ctx, chars[:, t]), floor)
                 ctx = np.concatenate([ctx[:, 1:], chars[:, t : t + 1]], axis=1)
             base = np.array([h.score for h in hyps])[hyp_idx]
-            total = base + lp + static
+            total = base + lp + static + extra
             top = np.argpartition(-total, per_group)[:per_group] if m > per_group else np.arange(m)
             for r in top:
                 phrase, freq, _, _ = group[edge_idx[r]]
@@ -258,7 +274,7 @@ class BeamDecoder:
             if self.weights.fresh is not None and beams[0][0].ctx != clause_start:
                 beams[0].append(Hyp("", clause_start, -self.weights.fresh))
         for j in range(len(beams), n + 1):
-            beams.append(self._extend(beams, syllables, j, locks_t, toned))
+            beams.append(self._extend(beams, syllables, j, locks_t, toned, history))
         self._cache_key, self._cache_syllables, self._cache_beams = key, list(syllables), beams
         self.last_new_positions = n - reuse
 

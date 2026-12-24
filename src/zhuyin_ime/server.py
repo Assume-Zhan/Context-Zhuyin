@@ -79,6 +79,7 @@ class Reranker:
         self.warm_context: str | None = None
         self.recent_ms: deque[float] = deque(maxlen=1000)
         self.pool_types: Counter[str] = Counter()
+        self.skipped = self.changed = 0
         threading.Thread(target=self._run, daemon=True, name="reranker").start()
 
     def request(self, conn: Connection, delay: float | None = None) -> None:
@@ -109,6 +110,7 @@ class Reranker:
         ms = sorted(self.recent_ms)
         pick = (lambda q: round(ms[min(len(ms) - 1, int(q * len(ms)))], 2)) if ms else (lambda q: None)
         out = {"calls": len(ms), "p50_ms": pick(0.5), "p95_ms": pick(0.95)}
+        out |= {"skipped": self.skipped, "changed": self.changed}
         return out | {"pool_types": dict(self.pool_types)}
 
     def choose(
@@ -122,7 +124,7 @@ class Reranker:
         """Pool type and the fused best candidate that keeps the phrases the
         user picked (libchewing does not know about them)."""
         context = history[-64:]
-        kind, texts = self.pool.build(decoder_texts, syllables)
+        kind, texts = self.pool.build(decoder_texts, syllables, toned)
         texts = [t for t in texts if keeps_locks(t, locks)]
         if len(texts) < 2:
             return kind, texts[0] if texts else ""
@@ -133,7 +135,9 @@ class Reranker:
         side = None
         if w.reading or user is not None:
             unseen = Weights(edge=0.0, reading=w.reading, tone1=w.tone1)
-            side = [side_score(self.engine.lexicon, unseen, t, syllables, toned, user) for t in texts]
+            side = [
+                side_score(self.engine.lexicon, unseen, t, syllables, toned, user, history) for t in texts
+            ]
         if self.homophone:
             lm = self.scorer.score_homophone(context, texts, syllables)
         else:
@@ -171,6 +175,7 @@ class Reranker:
             if conn is None:
                 continue  # a warm up request arrived; handle it first
             with conn.lock:
+                self.skipped += conn.session.skip_confident()
                 req = conn.session.rerank_request()
                 toned = req is not None and conn.session.segments[req[0]].toned
             if req is None:
@@ -190,6 +195,7 @@ class Reranker:
                     conn.stamp(st)
                 more = conn.session.rerank_request() is not None
             if st is not None:
+                self.changed += 1
                 conn.send({"op": "state", "id": None, "push": True, **st.to_json()})
             if more:
                 # The next segment, or a later one decoded again with new context.
@@ -297,11 +303,13 @@ def serve(socket_path: str, engine: Engine, reranker: Reranker | None = None, re
         threading.Thread(target=c.serve, daemon=True).start()
 
 
-def build_engine(ngram: str, dict_dir: str, beam: int, user: UserStore | None = None) -> Engine:
+def build_engine(ngram: str, dict_dir: str, beam: int, user: UserStore | None = None, **options) -> Engine:
     from zhuyin_rescore.lexicon import Lexicon, load_entries
     from zhuyin_rescore.ngram import CharNgram
 
-    return Engine(Lexicon(load_entries(dict_dir), "mixed"), CharNgram.load(ngram), beam=beam, user=user)
+    return Engine(
+        Lexicon(load_entries(dict_dir), "mixed"), CharNgram.load(ngram), beam=beam, user=user, **options
+    )
 
 
 def build_scorer(model: str, device: str, dtype: str, threads: int, graph: bool = False):
@@ -386,6 +394,18 @@ def main() -> None:
         default=USER_STORE,
         help="file of the phrases learned from picks (delete it to forget them); empty: do not learn",
     )
+    ap.add_argument(
+        "--tones",
+        default="always",
+        choices=["always", "auto"],
+        help="always: the user types tones and Space is tone 1; auto: guess, for toneless typing",
+    )
+    ap.add_argument(
+        "--gate-margin",
+        type=float,
+        default=5.0,
+        help="rerank only if the decoder's best leads its second by less than this; 0: always rerank",
+    )
     ap.add_argument("--nice", type=int, default=5, help="lower the process priority")
     args = ap.parse_args()
 
@@ -394,7 +414,12 @@ def main() -> None:
         print(f"{COMPACT_NGRAM} not found, using {COUNTS_NGRAM} (scripts/compact_ngram.py saves memory)")
         args.ngram = COUNTS_NGRAM
     engine = build_engine(
-        args.ngram, args.dict_dir, args.beam, UserStore(args.user_store) if args.user_store else None
+        args.ngram,
+        args.dict_dir,
+        args.beam,
+        UserStore(args.user_store) if args.user_store else None,
+        always_toned=args.tones == "always",
+        gate_margin=args.gate_margin or None,
     )
     reranker = None
     if args.reranker:

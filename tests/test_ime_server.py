@@ -139,7 +139,7 @@ def test_pool_candidates_keep_the_picked_phrases(engine):
     from zhuyin_ime.server import Reranker
 
     class ChewingPool(PoolBuilder):
-        def build(self, decoder_texts, syllables):
+        def build(self, decoder_texts, syllables, toned=False):
             return "toned+chewing", decoder_texts + ["但我", "彈喔"]  # n-best that ignores the pick
 
     rr = Reranker(PreferSecond(), engine, ChewingPool(), FUSION_PRESETS["qwen"])

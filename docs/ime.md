@@ -193,7 +193,7 @@ desktop input source settings and ibus-daemon starts it on demand.
 | --- | --- |
 | bopomofo keys | compose a syllable; a symbol of a filled slot replaces it |
 | `6` `3` `4` `7` | finish the syllable with tone 2, 3, 4, neutral |
-| Space | finish the syllable without a tone (matches any tone); with nothing being composed, open the candidate window |
+| Space | finish the syllable in tone 1 (with `--tones auto` and toneless typing: any tone); with nothing being composed, open the candidate window |
 | Down | open the candidate window at the cursor (at the end: phrases ending there, before any trailing punctuation) |
 | `1` to `9` | pick a candidate; nothing but another pick or an edit changes it, and it is learned on commit |
 | Down / Up (window open) | move the highlight; past the last or first item, turn the page |
@@ -290,7 +290,9 @@ fusion (`IME_WEIGHTS` in `src/zhuyin_ime/session.py`):
 - `reading`: log P(typed reading | phrase), from the dictionary's phrase
   frequencies (for a character: over all phrases that contain it);
 - `tone1`: a penalty for reading an unmarked syllable with a marked tone when
-  the user types tones (Space then means tone 1); toneless typing is unchanged;
+  the user types tones (Space then means tone 1). The server assumes this by
+  default (`--tones always`); `--tones auto` guesses it from what was typed, for
+  users who leave tones out;
 - `fresh`: text typed right after a commit may start a new clause instead of
   continuing the last one, at this cost.
 
@@ -302,7 +304,8 @@ of news and Common Voice not used for tuning, counts n-gram, tone1 3):
 | before | 3.15% | 6.03% | 3.41% | 2.96% |
 | reading 1, tone1 3, fresh 1 to 3 | 2.13% | 5.62% | 2.01 to 2.17% | 2.18 to 2.25% |
 
-The default is `fresh` 2. With the Qwen reranker (140 of these clauses, on
+The default is `fresh` 2, and `tone1` was later raised to 5 (600 of these
+clauses, toned: 1.91% -> 1.79%). With the Qwen reranker (140 of these clauses, on
 the CPU): 1.08% -> 0.50% toned, 4.08% -> 3.75% toneless. Key latency did not
 change. These sets (`scripts/build_dict_dev.py`) take their readings from the
 same dictionary as the IME, since the g2pW model could not be downloaded, so
@@ -311,19 +314,48 @@ the gains are optimistic and not comparable with the tables above; the
 
 ## Learning
 
-Phrases picked by hand are learned when they are committed: the phrase, a run
-of adjacent picks as one phrase (names), and a lone character together with
-the one before it. They get a bonus in the decoder and the fusion and come
-first in the candidate window. Picking another phrase for the same reading
-halves the old one. A phrase usually sticks after one pick; a single
-character moves the score less, since it has many homophones. Text that was
-only accepted is not learned.
+Phrases picked by hand are learned when they are committed: the phrase, or a
+run of adjacent picks as one phrase (names). They get a bonus in the decoder
+and the fusion and come first in the candidate window. Text that was only
+accepted is not learned.
+
+- **Phrases** apply everywhere, and usually stick after one pick. Picking
+  another phrase for the same reading halves the old one.
+- **Single characters** have many homophones, so they are stored with the two
+  characters before them and apply after the same two (or, weaker, the same
+  one). Another pick in the same place replaces the old one. A character picked
+  in several different places also gets a small bonus everywhere.
+- **Fading**: a pick loses half its weight every 60 days (`HALF_LIFE_DAYS`),
+  counted from the last time it was picked or committed.
+
+Collateral check (decoder CER on 600 other clauses, 1.79% with nothing
+learned): seven common characters learned without their place cost 0.15
+points after one pick each and 0.30 after three; with the place, nothing after
+one pick and 0.15 after picks in three places. Three learned phrases cost
+nothing either way.
 
 The store is `outputs/user/picks.json` (`--user-store`; empty turns learning
-off): phrases with readings and counts, never sentences, readable by the
-owner only. Delete it with the server stopped to forget everything.
-Collateral check: with ten common homophones learned, decoder CER on 600 other
-clauses rises from 1.91% to 2.06% (one pick each) and 2.30% (ten picks each).
+off): phrases with readings, counts and dates, and for single characters the
+at most two characters before them; never sentences, readable by the owner
+only. Delete it with the server stopped to forget everything. Files written
+before the place was stored are still read.
+
+## When the reranker runs
+
+The reranker is only asked about a segment if the decoder's best candidate
+leads its second by less than 5 (`--gate-margin`, in log probability; 0: always
+ask), or if the shown text comes from an earlier rerank or uses a learned
+phrase. `{"op": "stats"}` counts the calls, the segments skipped and the
+calls that changed the text.
+
+Qwen zh-TW on the RTX 3060, clauses with tones and readings from the
+dictionary (so the CER is optimistic):
+
+| clauses | decoder only | always rerank | margin 5 | calls saved |
+| --- | --- | --- | --- | --- |
+| 700, used to choose the margin | 1.98% | 1.03% | 1.00% | 53% |
+| 300 others | 2.52% | 1.31% | 1.35% | 60% |
+| the same 300, cut at one and two thirds | 6.20% | 3.16% | 3.28% | 44% |
 
 ## Limitations (next steps)
 

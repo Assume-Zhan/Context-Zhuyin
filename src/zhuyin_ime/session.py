@@ -40,7 +40,7 @@ MAX_SYLLABLES = 40
 # prefix unless the decoder now prefers another by more than this.
 KEEP_MARGIN = 3.0
 # Tuned with scripts/tune_ime_decoder.py (docs/ime.md, Readings).
-IME_WEIGHTS = Weights(prior=0.3, edge=-1.0, mismatch=-3.0, reading=1.0, tone1=3.0, fresh=2.0)
+IME_WEIGHTS = Weights(prior=0.3, edge=-1.0, mismatch=-3.0, reading=1.0, tone1=5.0, fresh=2.0)
 
 
 @dataclass
@@ -104,8 +104,14 @@ class Engine:
         beam: int = 32,
         k: int = 30,
         user: UserStore | None = None,
+        always_toned: bool = False,
+        gate_margin: float | None = None,
     ):
-        """user: phrases learned from picks; None turns learning off."""
+        """user: phrases learned from picks; None turns learning off.
+        always_toned: the user always types tones, so Space is tone 1;
+        otherwise this is guessed from what was typed.
+        gate_margin: do not ask the reranker about a segment whose best
+        decoder candidate leads the second by this much; None: always ask."""
         if lexicon.condition != "mixed":
             raise ValueError("the IME needs a lexicon built with condition='mixed'")
         self.lexicon = lexicon
@@ -114,6 +120,8 @@ class Engine:
         self.beam = beam
         self.k = k
         self.user = user
+        self.always_toned = always_toned
+        self.gate_margin = gate_margin
 
     def valid_syllable(self, syllable: str) -> bool:
         return bool(self.lexicon.lookup_span((syllable,), 1))
@@ -191,6 +199,8 @@ class Session:
         """Whether unmarked syllables here mean tone 1: the segment has its
         share of tone marks, or is too short to tell and the user typed them
         so far (about a quarter of all syllables are tone 1)."""
+        if self.engine.always_toned:
+            return True
         marks = sum(has_tone(s) for s in syllables)
         if marks or len(syllables) > 3:
             return marks * 3 >= len(syllables)
@@ -237,8 +247,8 @@ class Session:
         """Commit the preedit. The history continues across commits, Enter
         included: text committed early is the context of what follows."""
         text = self._text() if self.syllables else ""
-        self.history = (self.history + text)[-HISTORY_CHARS:]
         self._learn(text)
+        self.history = (self.history + text)[-HISTORY_CHARS:]
         self.syllables, self.locks, self.cursor = [], {}, 0
         self.composer.clear()
         self.cand_items = []
@@ -248,9 +258,11 @@ class Session:
     def _learn(self, text: str) -> None:
         """Remember the picks in the committed text. Adjacent picks (a name
         picked character by character) are one phrase; its single characters
-        say nothing on their own. A lone character is also learned with the
-        one before it, which tells homophones apart."""
-        if self.engine.user is None or not self.locks:
+        say nothing on their own."""
+        if self.engine.user is None or not text:
+            return
+        self.engine.user.used(text, self.syllables, self.history)
+        if not self.locks:
             return
         runs: list[list[tuple[int, int]]] = []
         for span in sorted(self.locks):
@@ -266,9 +278,9 @@ class Session:
             else:
                 found.add((start, end))
                 found.update((s, e) for s, e in run if e - s > 1)
-            if end - start == 1 and start > 0 and not is_literal(self.syllables[start - 1]):
-                found.add((start - 1, end))
-        self.engine.user.learn([(text[s:e], tuple(self.syllables[s:e])) for s, e in sorted(found)])
+        self.engine.user.learn(
+            [(text[s:e], tuple(self.syllables[s:e]), self.history + text[:s]) for s, e in sorted(found)]
+        )
 
     def _end_line(self) -> None:
         """Record a boundary in the history: Enter with nothing to commit
@@ -309,18 +321,20 @@ class Session:
             spans = [(end - length, end) for length in range(min(6, end - start), 0, -1)]
         items, seen = [], set()
         for s, e in spans:
-            for phrase in self._span_candidates(tuple(self.syllables[s:e])):
+            for phrase in self._span_candidates(tuple(self.syllables[s:e]), self.history + self.text[:s]):
                 if (s, e, phrase) not in seen:
                     seen.add((s, e, phrase))
                     items.append((s, e, phrase))
         self.cand_items, self.cand_page, self.cand_cursor = items, 0, 0
         return self._state()
 
-    def _span_candidates(self, span: tuple[str, ...]) -> list[str]:
-        """Learned phrases first, then the dictionary by frequency and reading."""
+    def _span_candidates(self, span: tuple[str, ...], left: str = "") -> list[str]:
+        """Phrases learned for this place (left: the text before it) first,
+        then the dictionary by frequency and reading."""
         w = self.engine.weights
         lex = self.engine.lexicon
-        learned = self.engine.user.bonuses(span) if self.engine.user is not None else {}
+        matches = self.engine.user.matches(span) if self.engine.user is not None else {}
+        learned = {p: b for p, m in matches.items() if (b := m.bonus(left)) > 0}
         tone1 = w.tone1 if self._types_tones(list(span)) else 0.0
 
         def rank(item: tuple[str, int]) -> float:
@@ -547,6 +561,34 @@ class Session:
         return self._state(commit=commit)
 
     # ---------------------------------------------------------------- reranking
+    def skip_confident(self) -> int:
+        """Mark the segments the decoder is sure about as scored, so the
+        reranker is not asked; returns how many."""
+        margin, skipped = self.engine.gate_margin, 0
+        if margin is None:
+            return 0
+        for key in self.segment_keys:
+            seg = self.segments[key]
+            if seg.seen or len(seg.kbest) < 2 or seg.kbest[0].score - seg.kbest[1].score < margin:
+                continue
+            # Not when a reranked text is shown instead, nor when the lead
+            # may come from a learned phrase rather than from the text.
+            if seg.text() == seg.kbest[0].text and not self._uses_learned(key, seg.text()):
+                seg.seen = True
+                skipped += 1
+        return skipped
+
+    def _uses_learned(self, key: tuple, text: str) -> bool:
+        if self.engine.user is None:
+            return False
+        context, syllables = key[0], key[1]
+        for i in range(len(text)):
+            for j in range(i + 1, min(len(text), i + MAX_PHRASE) + 1):
+                learned = self.engine.user.matches(syllables[i:j]).get(text[i:j])
+                if learned is not None and learned.bonus(context + text[:i]) > 0:
+                    return True
+        return False
+
     def rerank_request(self) -> tuple[tuple, str, list[Decoded], list[str]] | None:
         """(segment key, context, k-best, typed syllables) of the first
         segment the reranker has not scored yet, or None."""

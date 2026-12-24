@@ -73,7 +73,7 @@ def main() -> None:
 
     sock = os.path.join(tempfile.mkdtemp(), "ime.sock")
     cmd = [sys.executable, "-m", "zhuyin_ime.server", "--socket", sock, "--nice", "0", "--user-store", ""]
-    cmd += args.server_args.split()
+    cmd += ["--tones", "always" if args.condition == "full" else "auto"] + args.server_args.split()
     server = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         for _ in range(1200):
