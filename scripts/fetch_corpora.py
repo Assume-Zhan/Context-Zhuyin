@@ -28,7 +28,7 @@ SOURCES = {
     # Traditional Chinese Common Crawl, 2025-33 crawl (August 2025).
     "web": (
         "jed351/Traditional-Chinese-Common-Crawl-Filtered",
-        [f"2025_33/2025_33_C4_Traditional_Chinese-0000{i}-of-00008.parquet" for i in (1, 2)],
+        [f"2025_33/2025_33_C4_Traditional_Chinese-0000{i}-of-00005.parquet" for i in (1, 2)],
     ),
     # Common Voice 25 zh-TW sentence list (text only, CC0).
     "cv": ("OpenFormosa/common_voice_25_zh-TW", ["source/validated_sentences.tsv"]),
