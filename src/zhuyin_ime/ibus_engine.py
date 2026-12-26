@@ -67,6 +67,13 @@ SHIFT_KEYS = {IBus.KEY_Shift_L, IBus.KEY_Shift_R}
 SHIFT_TAP_SECONDS = 0.5
 MODE_SYMBOLS = {False: "中", True: "英"}
 
+# Model led mode: the switch, pausing the text memory, forgetting it.
+MEMORY_MENU = {
+    "ModelLed": ("模型主導（試用）", IBus.PropType.TOGGLE),
+    "MemoryPause": ("暫停記錄句子", IBus.PropType.TOGGLE),
+    "MemoryClear": ("清除記住的句子", IBus.PropType.NORMAL),
+}
+
 SOCKET_PATH = DEFAULT_SOCKET
 
 
@@ -97,6 +104,18 @@ class ZhuyinLmEngine(IBus.Engine):
         )
         self.props = IBus.PropList()
         self.props.append(self.mode_prop)
+        self.private = False  # the focused field asks not to be recorded
+        self.menu = {}
+        for key, (label, kind) in MEMORY_MENU.items():
+            self.menu[key] = IBus.Property(
+                key=key,
+                prop_type=kind,
+                label=IBus.Text.new_from_string(label),
+                sensitive=True,
+                visible=False,  # until the server says the mode is available
+                state=IBus.PropState.UNCHECKED,
+            )
+            self.props.append(self.menu[key])
 
     # ------------------------------------------------------------ connection
     def _ensure_connected(self) -> bool:
@@ -224,16 +243,40 @@ class ZhuyinLmEngine(IBus.Engine):
             ctrl=bool(state & IBus.ModifierType.CONTROL_MASK),
             alt=bool(state & IBus.ModifierType.MOD1_MASK),
             english=ZhuyinLmEngine.english,
+            private=self.private,
         )
         return bool(st and st.get("handled"))
 
     def do_focus_in(self):
         self.register_properties(self.props)
         self._show_mode()  # another window may have switched the mode
+        self._memory("status")
+
+    def do_set_content_type(self, purpose, hints):
+        secret = (int(IBus.InputPurpose.PASSWORD), int(IBus.InputPurpose.PIN))
+        self.private = int(purpose) in secret or bool(int(hints) & int(IBus.InputHints.PRIVATE))
+
+    def _memory(self, action: str) -> None:
+        """Send a menu action and show the resulting state in the menu."""
+        st = self._request("memory", action=action) or {}
+        on = bool(st.get("enabled"))
+        checked = {"ModelLed": on, "MemoryPause": bool(st.get("paused"))}
+        for key, prop in self.menu.items():
+            prop.set_visible(bool(st.get("available")) and (on or key != "MemoryPause"))
+            prop.set_state(IBus.PropState.CHECKED if checked.get(key) else IBus.PropState.UNCHECKED)
+            self.update_property(prop)
 
     def do_property_activate(self, prop_name, prop_state):
         if prop_name == "InputMode":
             self._toggle_mode()
+        elif prop_name in self.menu:
+            checked = self.menu[prop_name].get_state() == IBus.PropState.CHECKED
+            actions = {
+                "ModelLed": "off" if checked else "on",
+                "MemoryPause": "resume" if checked else "pause",
+                "MemoryClear": "clear",
+            }
+            self._memory(actions[prop_name])
 
     def do_focus_out(self):
         self._request("focus_out")

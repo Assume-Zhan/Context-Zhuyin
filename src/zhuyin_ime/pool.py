@@ -106,12 +106,25 @@ class PoolBuilder:
         return TONED_WITH_CHEWING, pool
 
 
-def fuse(lm: list[float], ngram: list[float], weights: Fusion, side: list[float] | None = None) -> int:
+def fuse(
+    lm: list[float],
+    ngram: list[float],
+    weights: Fusion,
+    side: list[float] | None = None,
+    pool: int | None = None,
+) -> int:
     """Index of the best candidate under the fusion score. side: what the
-    character models cannot see (readings, learned phrases), added as is."""
+    character models cannot see (readings, learned phrases), added as is. pool: candidates from here
+    on came from the model's own search and share one rank."""
     best, best_s = 0, float("-inf")
     for i, (x, g) in enumerate(zip(lm, ngram, strict=True)):
-        s = x + weights.a * g - weights.beta * (i > 0) - weights.mu * i + (side[i] if side else 0.0)
+        s = (
+            x
+            + weights.a * g
+            - weights.beta * (i > 0)
+            - weights.mu * (i if pool is None else min(i, pool))
+            + (side[i] if side else 0.0)
+        )
         if s > best_s:
             best, best_s = i, s
     return best

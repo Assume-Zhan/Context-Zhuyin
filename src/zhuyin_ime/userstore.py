@@ -22,12 +22,12 @@ from __future__ import annotations
 
 import json
 import math
-import os
 import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
 
+from zhuyin_ime.memory import write_private
 from zhuyin_rescore.textproc import HAN_CHAR
 from zhuyin_rescore.zhuyin import SYMBOLS, has_tone, strip_tone
 
@@ -139,13 +139,8 @@ class UserStore:
         if self.path is None:
             return
         rows = [[p, list(r), round(c, 3), at, round(d, 2)] for (p, r, at), (c, d) in self.counts.items()]
-        tmp = self.path.with_suffix(".tmp")
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump({"version": 2, "entries": rows}, f, ensure_ascii=False, indent=0)
-            os.replace(tmp, self.path)
+            write_private(self.path, {"version": 2, "entries": rows})
         except OSError as exc:  # learning must never take the IME down
             print(f"user store not saved: {exc}", flush=True)
 

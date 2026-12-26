@@ -4,6 +4,7 @@ Protocol: JSON lines. A front end sends requests with an integer "id"
   {"op": "key", "id": 1, "char": "q", "name": "", "shift": false, "ctrl": false, "alt": false,
    "english": false}
   {"op": "reset", "id": 2}  {"op": "focus_out", "id": 3}  {"op": "ping", "id": 4}
+  {"op": "memory", "id": 5, "action": "on"}   (off, pause, resume, clear, status)
 and gets one reply with the same id: {"op": "state", "id": 1, ...State fields}.
 When the LM reranker finds a better candidate for a segment of the current
 input, the server pushes {"op": "state", "id": null, "push": true, ...} on
@@ -28,6 +29,7 @@ from pathlib import Path
 
 import numpy as np
 
+from zhuyin_ime.memory import COPY_BONUS, TextMemory, copy_bonus
 from zhuyin_ime.pool import FUSION_PRESETS, Fusion, PoolBuilder, fuse
 from zhuyin_ime.session import Engine, Key, Session, State
 from zhuyin_ime.userstore import UserStore
@@ -36,6 +38,7 @@ from zhuyin_rescore.beam import Lock, Weights, keeps_locks, side_score
 COMPACT_NGRAM = "outputs/ngram/zhtw-o4-q16"
 COUNTS_NGRAM = "outputs/ngram/zhtw-o4"
 USER_STORE = "outputs/user/picks.json"
+MEMORY = "outputs/user/memory.json"
 
 
 def trim_heap() -> None:
@@ -66,14 +69,21 @@ class Reranker:
         fusion: dict[str, Fusion] | None = None,
         debounce_ms: float = 100.0,
         homophone: bool = False,
+        lead=None,
+        copy: tuple[float, float] = COPY_BONUS,
     ):
         """homophone: call scorer.score_homophone with the typed syllables
-        (character LM with homophone normalization) instead of score_cached."""
+        (character LM with homophone normalization) instead of score_cached.
+        lead: LMDecoder for the model led mode, in which the model also searches
+        for candidates itself, after reading the engine's text memory.
+        copy: weights of copy_bonus in that mode."""
         self.scorer = scorer
         self.engine = engine
         self.pool = pool or PoolBuilder()
         self.fusion = fusion or FUSION_PRESETS["qwen"]
         self.homophone = homophone
+        self.lead = lead
+        self.copy = copy
         self.debounce = debounce_ms / 1000.0
         self.cond = threading.Condition()
         self.pending: dict[int, tuple[float, Connection]] = {}
@@ -101,11 +111,20 @@ class Reranker:
             self.cond.notify()
 
     def _warm_now(self, context: str) -> None:
+        if self._model_led():
+            try:
+                self.lead.prefix.load(self.engine.memory.prompt(context))
+            except Exception as exc:
+                print(f"reranker warm up error: {exc}", flush=True)
+            return
         build = getattr(self.scorer, "set_context", None) or self.scorer.context_cache
         try:
             build(context)
         except Exception as exc:
             print(f"reranker warm up error: {exc}", flush=True)
+
+    def _model_led(self) -> bool:
+        return self.lead is not None and self.engine.model_led()
 
     def stats(self) -> dict:
         ms = sorted(self.recent_ms)
@@ -127,10 +146,15 @@ class Reranker:
         context = history[-64:]
         kind, texts = self.pool.build(decoder_texts, syllables, toned)
         texts = [t for t in texts if keeps_locks(t, locks)]
+        led, known, user = self._model_led(), len(texts), self.engine.user
+        if led:
+            prompt = self.engine.memory.prompt(context)
+            own = self.lead.decode(prompt, syllables, locks, user=user, history=history)
+            texts += [t for t, _ in own if t not in texts and keeps_locks(t, locks)]
         if len(texts) < 2:
             return kind, texts[0] if texts else ""
         ngram = self.engine.ngram.score_batch(texts, history=context)
-        w, user = self.engine.weights, self.engine.user
+        w = self.engine.weights
         if w.fresh is not None:  # as in the decoder: the text may start a new clause
             ngram = np.maximum(ngram, self.engine.ngram.score_batch(texts) - w.fresh)
         side = None
@@ -139,11 +163,16 @@ class Reranker:
             side = [
                 side_score(self.engine.lexicon, unseen, t, syllables, toned, user, history) for t in texts
             ]
-        if self.homophone:
+        if led:
+            lm = self.lead.score(texts)
+            if any(self.copy):
+                bonus = [copy_bonus(prompt, context, t, self.copy) for t in texts]
+                side = [a + b for a, b in zip(side or [0.0] * len(texts), bonus, strict=True)]
+        elif self.homophone:
             lm = self.scorer.score_homophone(context, texts, syllables)
         else:
             lm = self.scorer.score_cached(context, texts)
-        return kind, texts[fuse(lm, ngram.tolist(), self.fusion[kind], side)]
+        return kind, texts[fuse(lm, ngram.tolist(), self.fusion[kind], side, known if led else None)]
 
     def _run(self) -> None:
         # One throw away call so the first real rerank does not pay for lazy
@@ -239,6 +268,7 @@ class Connection:
                     alt=bool(msg.get("alt")),
                     english=bool(msg.get("english")),
                 )
+                self.session.set_private(bool(msg.get("private")))
                 before = self.session.version
                 st = self.session.process_key(key)
                 changed = self.session.version != before
@@ -246,6 +276,8 @@ class Connection:
                 st, changed = self.session.reset(), False
             elif op == "focus_out":
                 st, changed = self.session.focus_out(), False
+            elif op == "memory":
+                return self._memory(str(msg.get("action", "")))
             elif op == "stats":
                 return {"reranker": self.reranker.stats() if self.reranker else None}
             else:
@@ -260,6 +292,16 @@ class Connection:
             if changed and self.session.syllables:
                 self.reranker.request(self)
         return st
+
+    def _memory(self, action: str) -> dict:
+        """Switch or report the model led mode and its text memory."""
+        memory = self.session.engine.memory
+        if memory is None or self.reranker is None or self.reranker.lead is None:
+            return {"available": False}
+        status = memory.control(action)
+        if action in ("on", "clear") and memory.enabled:
+            self.reranker.warm(self.session.history[-64:])  # also drops cleared text from the GPU
+        return {"available": True, **status}
 
     def serve(self) -> None:
         buf = b""
@@ -290,7 +332,7 @@ class Connection:
                             st = self.session.reset()
                             self.stamp(st)
                     if isinstance(st, dict):
-                        self.send({"op": "stats", "id": msg.get("id"), **st})
+                        self.send({"op": msg.get("op"), "id": msg.get("id"), **st})
                     else:
                         self.send({"op": "state", "id": msg.get("id"), **st.to_json()})
 
@@ -415,6 +457,21 @@ def main() -> None:
         default=5.0,
         help="rerank only if the decoder's best leads its second by less than this; 0: always rerank",
     )
+    ap.add_argument(
+        "--memory",
+        default=MEMORY,
+        help="file of the recent text for the model led mode, which is off until switched on "
+        "from the input method menu; empty: mode not available",
+    )
+    ap.add_argument(
+        "--copy-bonus",
+        type=float,
+        nargs=2,
+        default=COPY_BONUS,
+        metavar=("U", "V"),
+        help="model led mode: bonus for characters that occur in the memory, and per further "
+        "character of a string of it they continue; 0 0 turns it off",
+    )
     ap.add_argument("--nice", type=int, default=5, help="lower the process priority")
     args = ap.parse_args()
 
@@ -429,6 +486,7 @@ def main() -> None:
         UserStore(args.user_store) if args.user_store else None,
         always_toned=args.tones == "always",
         gate_margin=args.gate_margin or None,
+        memory=TextMemory(args.memory) if args.memory else None,
     )
     reranker = None
     if args.reranker:
@@ -443,8 +501,26 @@ def main() -> None:
             scorer = build_charlm_scorer(args.reranker, engine, args.threads, args.int8, args.charlm_backend)
         else:
             scorer = build_scorer(args.reranker, args.device, args.dtype, args.threads, args.graph)
+        lead = None
+        if args.memory and args.reranker_type == "qwen" and not args.graph:
+            from zhuyin_rescore.lm_decoder import LMDecoder
+
+            lead = LMDecoder(scorer, engine.lexicon, engine.weights, toned=engine.always_toned)
         homophone = args.reranker_type == "charlm" and args.normalizer == "homophone"
-        reranker = Reranker(scorer, engine, pool, FUSION_PRESETS[preset], args.debounce_ms, homophone)
+        reranker = Reranker(
+            scorer,
+            engine,
+            pool,
+            FUSION_PRESETS[preset],
+            args.debounce_ms,
+            homophone,
+            lead,
+            tuple(args.copy_bonus),
+        )
+        if lead is not None and engine.model_led():
+            reranker.warm("")
+    if reranker is None or reranker.lead is None:
+        engine.memory = None  # no model to lead: record nothing, whatever the file says
     trim_heap()
     chewing = "with libchewing n-best" if reranker and reranker.pool.chewing else "decoder pool only"
     print(f"zhuyin-ime server on {args.socket} (reranker: {args.reranker or 'off'}, {chewing})", flush=True)

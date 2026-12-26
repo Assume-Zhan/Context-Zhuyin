@@ -357,6 +357,60 @@ dictionary (so the CER is optimistic):
 | 300 others | 2.52% | 1.31% | 1.35% | 60% |
 | the same 300, cut at one and two thirds | 6.20% | 3.16% | 3.28% | 44% |
 
+## Model led mode (trial, off by default)
+
+Normally the decoder proposes and the LM only chooses among its candidates.
+In this mode the LM also searches by itself (`zhuyin_rescore/lm_decoder.py`):
+the dictionary only says which characters a syllable can be. Its candidates
+join the pool and the usual fusion decides. The decoder still draws the first
+preedit at once; the LM's answer arrives a moment later, for every segment
+(the margin above is not used).
+
+Before each conversion the LM reads the text committed recently, so names and
+words used once come back without being picked. That text is kept in the KV
+cache and only new tokens are computed. Hand picks are learned as before.
+
+Switch it in the input method menu of the IBus panel, together with pausing
+and clearing the memory; or send `{"op": "memory", "action": "on"}` (`off`,
+`pause`, `resume`, `clear`, `status`). It needs the Qwen reranker without
+`--graph`.
+
+What is stored: whole sentences, unlike the store of picks, in
+`outputs/user/memory.json` (`--memory`; empty removes the mode). Nothing is
+recorded until the mode is on. The file is readable by its owner only and
+holds the last 3,000 characters at most. Switching the mode off stops the
+recording but keeps the text; clear removes it. Fields that the application
+marks as password, PIN or private are neither recorded nor learned from, but
+an application that does not mark them cannot be recognized. Mistakes that
+are committed without correcting them are remembered too.
+
+Offline check on the RTX 3060, dictionary readings, unrelated articles (and in
+the second column the earlier text, too) in the memory. The second column is
+120 news clauses chosen because they repeat a rare string from earlier in the
+same article, so it shows the best case; nobody's real typing was measured.
+
+| CER | 400 ordinary clauses | 120 clauses with repeated rare strings |
+| --- | --- | --- |
+| decoder only | 1.70% | 7.85% |
+| LM search alone | 2.23% | 0.70% |
+| LM choosing from the decoder's pool | 1.01% | 2.41% |
+| model led mode (both pools) | 1.01% | 0.62% |
+
+With a full memory (2,900 characters) a rerank took 65 ms p50 and 77 ms p95
+on the RTX 3060 with a second server loaded; keys do not wait for it.
+`scripts/exp_model_only.py` and `scripts/exp_kv_memory.py` are the
+experiments that led here.
+
+`--copy-bonus U V` adds a bonus for characters that continue a string of the
+memory: U if the character occurs in it, plus V for every further character
+of a matching string (up to four). It is off by default. With Qwen it did not
+help: tuned on 120 cases of repeated rare strings (half with unrelated earlier
+text), no setting beat 0 0; the 120 test cases were already at 0.39% CER
+without it, and 0.5 4 cost 0.38 points after unrelated text and 0.09 on 400
+ordinary clauses (RTX 3060). A small converter model gains much more from it
+(`scripts/exp_reading_lm.py cache`: 18M parameters, 11.34% to 0.85% on the
+same test cases).
+
 ## Limitations (next steps)
 
 - Only the Dai Chien layout.

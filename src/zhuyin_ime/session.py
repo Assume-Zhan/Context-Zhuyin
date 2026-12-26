@@ -20,6 +20,7 @@ from collections import deque
 from dataclasses import asdict, dataclass, field
 
 from zhuyin_ime.composer import TONE_KEYS, Composer
+from zhuyin_ime.memory import TextMemory
 from zhuyin_ime.userstore import MAX_PHRASE, UserStore
 from zhuyin_rescore.beam import BeamDecoder, Decoded, Weights, keeps_locks
 from zhuyin_rescore.lexicon import Lexicon
@@ -107,12 +108,14 @@ class Engine:
         user: UserStore | None = None,
         always_toned: bool = False,
         gate_margin: float | None = None,
+        memory: TextMemory | None = None,
     ):
         """user: phrases learned from picks; None turns learning off.
         always_toned: the user always types tones, so Space is tone 1;
         otherwise this is guessed from what was typed.
         gate_margin: do not ask the reranker about a segment whose best
-        decoder candidate leads the second by this much; None: always ask."""
+        decoder candidate leads the second by this much; None: always ask.
+        memory: recent text for the model led mode."""
         if lexicon.condition != "mixed":
             raise ValueError("the IME needs a lexicon built with condition='mixed'")
         self.lexicon = lexicon
@@ -123,6 +126,10 @@ class Engine:
         self.user = user
         self.always_toned = always_toned
         self.gate_margin = gate_margin
+        self.memory = memory
+
+    def model_led(self) -> bool:
+        return self.memory is not None and self.memory.enabled
 
     def valid_syllable(self, syllable: str) -> bool:
         return bool(self.lexicon.lookup_span((syllable,), 1))
@@ -146,6 +153,7 @@ class Session:
         self.locks: dict[tuple[int, int], str] = {}
         self.cursor = 0
         self.history = ""
+        self.private = False  # a password field or similar: learn and record nothing
         self.version = 0
         # Segments of the current input by (context, syllables, relative
         # locks); kept across keys so only the segment being typed is decoded.
@@ -249,7 +257,10 @@ class Session:
         included: text committed early is the context of what follows."""
         text = self._text() if self.syllables else ""
         try:
-            self._learn(text)
+            if not self.private:
+                self._learn(text)
+                if self.engine.memory is not None:
+                    self.engine.memory.add(text, self.history)
         except Exception:  # learning must never cost the user the text
             traceback.print_exc()
         self.history = (self.history + text)[-HISTORY_CHARS:]
@@ -258,6 +269,12 @@ class Session:
         self.cand_items = []
         self._decode()
         return text
+
+    def set_private(self, private: bool) -> None:
+        """Entering or leaving a private field: text of one side must not
+        become the context, or the learned place, of the other."""
+        if private != self.private:
+            self.private, self.history = private, ""
 
     def _learn(self, text: str) -> None:
         """Remember the picks in the committed text. Adjacent picks (a name
@@ -293,6 +310,8 @@ class Session:
         as the start of what is typed next."""
         if self.history and not self.history.endswith("\n"):
             self.history = (self.history + "\n")[-HISTORY_CHARS:]
+            if self.engine.memory is not None and not self.private:
+                self.engine.memory.end_line()
 
     def _busy(self) -> bool:
         return bool(self.syllables) or not self.composer.empty()
@@ -549,6 +568,8 @@ class Session:
             # history in step so a retyped syllable sees what is left. A line
             # boundary stays (BackSpace in an empty message box deletes nothing).
             if self.history and not self.history.endswith("\n"):
+                if self.engine.memory is not None and not self.private:
+                    self.engine.memory.backspace(self.history)
                 self.history = self.history[:-1]
             return State(handled=False, version=self.version)
         return self._state()  # at the start of the preedit: nothing to delete
@@ -572,8 +593,8 @@ class Session:
         """Mark the segments the decoder is sure about as scored, so the
         reranker is not asked; returns how many."""
         margin, skipped = self.engine.gate_margin, 0
-        if margin is None:
-            return 0
+        if margin is None or self.engine.model_led():
+            return 0  # the model may know better from its memory, however sure the decoder is
         for key in self.segment_keys:
             seg = self.segments[key]
             if seg.seen or len(seg.kbest) < 2 or seg.kbest[0].score - seg.kbest[1].score < margin:

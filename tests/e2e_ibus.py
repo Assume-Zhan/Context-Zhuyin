@@ -69,7 +69,19 @@ def main() -> None:
         # which may live in another interpreter (conda in the CUDA 12.4 image).
         server_python = os.environ.get("ZHUYIN_SERVER_PYTHON", sys.executable)
         server = subprocess.Popen(
-            [server_python, "-m", "zhuyin_ime.server", "--socket", sock, "--nice", "0", "--user-store", ""],
+            [
+                server_python,
+                "-m",
+                "zhuyin_ime.server",
+                "--socket",
+                sock,
+                "--nice",
+                "0",
+                "--user-store",
+                "",
+                "--memory",
+                "",
+            ],
             env=env,
             cwd=ROOT,
             stdout=subprocess.PIPE,
