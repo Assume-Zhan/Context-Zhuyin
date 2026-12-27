@@ -817,8 +817,8 @@ def errors(a: str, b: str) -> int:
 
 def evaluate_arms(args) -> None:
     rows = {
-        name: [json.loads(line) for line in open(Path("data/dict-dev") / f"{name}.jsonl", encoding="utf-8")]
-        for name in ("news", "cv")
+        name: [json.loads(line) for line in open(Path(args.set_dir) / f"{name}.jsonl", encoding="utf-8")]
+        for name in args.sets
     }
     tune = {n: r[: args.tune] for n, r in rows.items()}
     test = {n: r[args.tune :] for n, r in rows.items()}
@@ -836,7 +836,13 @@ def evaluate_arms(args) -> None:
             for name, rs in sets.items():
                 out[name] = [
                     errors(
-                        conv.decode(r["context"][-args.context :], r["zhuyin_full"], beam, w, word=word),
+                        conv.decode(
+                            r["context"][-args.context :] if args.context else "",
+                            r["zhuyin_full"],
+                            beam,
+                            w,
+                            word=word,
+                        ),
                         r["text"],
                     )
                     for r in rs
@@ -1301,6 +1307,8 @@ def main() -> None:
     e.add_argument("--weights", type=float, nargs="+", default=[0.0, 0.5, 1.0])
     e.add_argument("--out", default="eval.json")
     e.add_argument("--context", type=int, default=64, help="characters of preceding text given")
+    e.add_argument("--set-dir", default="data/dict-dev", help="data/ctx-eval: g2pW readings, long context")
+    e.add_argument("--sets", nargs="+", default=["news", "cv"])
     m = sub.add_parser("memory")
     m.add_argument("--arms", nargs="+", required=True)
     m.add_argument("--beam", type=int, default=8)
