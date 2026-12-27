@@ -35,6 +35,15 @@ SOURCES = {
 }
 
 
+# Repos that rename their files: pin the revision the file names refer to.
+REVISIONS = {"web": "03b23205145df044e4bd985cc359304d27a1299e"}
+
+
+def download(source: str, filename: str) -> str:
+    repo, _ = SOURCES[source]
+    return hf_hub_download(repo, filename, repo_type="dataset", revision=REVISIONS.get(source))
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--sources", nargs="+", default=list(SOURCES), choices=list(SOURCES))
@@ -42,7 +51,7 @@ def main() -> None:
     for name in args.sources:
         repo, files = SOURCES[name]
         for filename in files:
-            path = hf_hub_download(repo, filename, repo_type="dataset")
+            path = download(name, filename)
             print(f"{name}: {repo}/{filename} -> {path}", flush=True)
 
 

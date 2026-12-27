@@ -28,7 +28,7 @@ from urllib.parse import urlsplit
 import pandas as pd
 from huggingface_hub import hf_hub_download
 
-from fetch_corpora import SOURCES
+from fetch_corpora import SOURCES, download
 from zhuyin_rescore.textproc import clean_paragraphs
 
 TW_HOSTS = {
@@ -137,7 +137,7 @@ def iter_web() -> Iterator[tuple[str, str, int | None, str]]:
     repo, files = SOURCES["web"]
     seen_urls: set[str] = set()
     for filename in files:
-        df = pd.read_parquet(hf_hub_download(repo, filename, repo_type="dataset"), columns=["url", "text"])
+        df = pd.read_parquet(download("web", filename), columns=["url", "text"])
         for url, text in zip(df["url"], df["text"], strict=True):
             if not url or url in seen_urls or not is_taiwan_host(url):
                 continue
