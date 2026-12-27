@@ -585,6 +585,43 @@ def make_muon(params, lr: float, momentum: float = 0.95):
     return Muon()
 
 
+def reading_alternatives(data_dir: Path, n_chars: int, alpha: float, k: int = 8):
+    """Per character id: up to k syllable ids it can be read as, and sampling
+    weights share ** alpha (alpha < 1 lifts rare readings such as Taiwan
+    standard ones). -1 pads; characters with one reading get no weight."""
+    vocab, lex = CharVocab.load(VOCAB), _lexicon()
+    index = {s: i for i, s in enumerate(json.loads((data_dir / "syllables.json").read_text()))}
+    ids = np.full((n_chars, k), -1, np.int32)
+    weights = np.zeros((n_chars, k), np.float32)
+    for c, shares in lex.char_readings.items():
+        i = vocab.index.get(c, UNK)
+        if i == UNK or len(shares) < 2:
+            continue
+        top = sorted(shares.items(), key=lambda x: -x[1])[:k]
+        for j, (reading, share) in enumerate(top):
+            if reading in index:
+                ids[i, j] = index[reading]
+                weights[i, j] = (share + 1e-4) ** alpha
+    return ids, weights
+
+
+def augment_readings(cb: np.ndarray, sb: np.ndarray, alts, p: float, r) -> np.ndarray:
+    """With probability p, give a polyphonic character another of its
+    readings, as people type Taiwan standard or neutral-tone readings that
+    the dictionary-derived training readings never show."""
+    ids, weights = alts[0][cb], alts[1][cb].copy()  # [b, t, k]
+    weights[ids == sb[..., None].astype(np.int32)] = 0  # never the current reading
+    total = weights.sum(-1)
+    pick = (r.random(sb.shape) < p) & (total > 0) & (sb > SYL_UNK)
+    if not pick.any():
+        return sb
+    cum = (weights[pick] / total[pick, None]).cumsum(-1)
+    j = np.minimum((cum < r.random(len(cum))[:, None]).sum(-1), ids.shape[-1] - 1)
+    out = sb.copy()
+    out[pick] = ids[pick, j]
+    return out
+
+
 def syllable_inputs(syls: np.ndarray, rng: np.random.Generator | None) -> np.ndarray:
     """[b, t + 1 + LOOKAHEAD] syllables per character -> [b, t, 1 + LOOKAHEAD]
     inputs for predicting characters 1..t. In training some lookahead is
@@ -652,6 +689,7 @@ def train(args) -> None:
             ids = [vocab.index[c] for c in homophones(lex, vocab, name)]
             hmask[i, ids] = True
         hmask = hmask.cuda()
+    alts = reading_alternatives(data_dir, n_chars, args.read_alpha) if args.read_aug > 0 else None
     params = sum(p.numel() for p in model.parameters())
     opts = []
     if args.muon:
@@ -676,6 +714,8 @@ def train(args) -> None:
         batch.starts, batch.sb = starts, None
         cb = np.stack([c[i : i + span] for i in starts]).astype(np.int64)
         sb = np.stack([s[i : i + span] for i in starts])
+        if alts is not None and r is rng:  # training batches only
+            sb = augment_readings(cb, sb, alts, args.read_aug, r)
         x = torch.from_numpy(cb[:, : args.ctx]).cuda()
         y = torch.from_numpy(cb[:, 1 : args.ctx + 1]).cuda()
         si = torch.from_numpy(syllable_inputs(sb, r if r is rng else None)).cuda()
@@ -732,6 +772,8 @@ def train(args) -> None:
                 "homophone",
                 "modern",
                 "muon",
+                "read_aug",
+                "read_alpha",
             )
         }
         config |= {
@@ -1432,6 +1474,8 @@ def main() -> None:
     t.add_argument("--homophone", action="store_true", help="loss over the typed syllable's homophones")
     t.add_argument("--modern", action="store_true", help="rotary positions, QK-Norm, squared ReLU")
     t.add_argument("--muon", type=float, default=0.0, help="Muon lr for hidden matrices (0: AdamW)")
+    t.add_argument("--read-aug", type=float, default=0.0, help="share of polyphonic chars re-read")
+    t.add_argument("--read-alpha", type=float, default=0.3, help="reading sampling weight: share ** alpha")
     t.add_argument("--save-every", type=int, default=0, help="also keep a checkpoint every n steps")
     e = sub.add_parser("eval")
     e.add_argument("--arms", nargs="+", default=["A", "B", "C"])
