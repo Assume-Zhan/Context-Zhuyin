@@ -75,7 +75,8 @@ class Reranker:
         """homophone: call scorer.score_homophone with the typed syllables
         (character LM with homophone normalization) instead of score_cached.
         lead: LMDecoder for the model led mode, in which the model also searches
-        for candidates itself, after reading the engine's text memory.
+        for candidates itself, after reading the engine's text memory; or
+        zhuyin_rescore.readlm.ReadLMLead, whose best text is shown as is.
         copy: weights of copy_bonus in that mode."""
         self.scorer = scorer
         self.engine = engine
@@ -143,10 +144,17 @@ class Reranker:
     ) -> tuple[str, str]:
         """Pool type and the fused best candidate that keeps the phrases the
         user picked (libchewing does not know about them)."""
+        led, user = self._model_led(), self.engine.user
+        if led and getattr(self.lead, "alone", False):
+            # The small model alone: its best text, no n-gram or fusion.
+            prompt = self.engine.memory.prompt(history[-self.lead.context_chars :])
+            own = self.lead.decode(prompt, syllables, locks, user=user, history=history)
+            best = next((t for t, _ in own if keeps_locks(t, locks)), None)
+            return "readlm", best or (decoder_texts[0] if decoder_texts else "")
         context = history[-64:]
         kind, texts = self.pool.build(decoder_texts, syllables, toned)
         texts = [t for t in texts if keeps_locks(t, locks)]
-        led, known, user = self._model_led(), len(texts), self.engine.user
+        known = len(texts)
         if led:
             prompt = self.engine.memory.prompt(context)
             own = self.lead.decode(prompt, syllables, locks, user=user, history=history)
@@ -472,6 +480,12 @@ def main() -> None:
         help="model led mode: bonus for characters that occur in the memory, and per further "
         "character of a string of it they continue; 0 0 turns it off",
     )
+    ap.add_argument(
+        "--readlm",
+        default=None,
+        help="model led mode with this reading LM folder alone (outputs/readlm/<name>) instead of "
+        "the reranker searching with the n-gram; needs --reranker and --memory",
+    )
     ap.add_argument("--nice", type=int, default=5, help="lower the process priority")
     args = ap.parse_args()
 
@@ -502,7 +516,11 @@ def main() -> None:
         else:
             scorer = build_scorer(args.reranker, args.device, args.dtype, args.threads, args.graph)
         lead = None
-        if args.memory and args.reranker_type == "qwen" and not args.graph:
+        if args.readlm and args.memory:
+            from zhuyin_rescore.readlm import ReadLMLead
+
+            lead = ReadLMLead(args.readlm, engine.lexicon, args.device)
+        elif args.memory and args.reranker_type == "qwen" and not args.graph:
             from zhuyin_rescore.lm_decoder import LMDecoder
 
             lead = LMDecoder(scorer, engine.lexicon, engine.weights, toned=engine.always_toned)

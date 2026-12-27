@@ -1,0 +1,94 @@
+"""ReadLM decoding with a tiny random model: what holds whatever the model
+says (locks, learned phrases, the server's model led mode with it)."""
+
+import json
+import shutil
+
+import pytest
+
+torch = pytest.importorskip("torch")
+
+
+@pytest.fixture(scope="module")
+def lexicon():
+    try:
+        from zhuyin_rescore.lexicon import Lexicon, load_entries
+
+        return Lexicon(load_entries(), "mixed")
+    except Exception as exc:
+        pytest.skip(f"lexicon unavailable: {exc}")
+
+
+@pytest.fixture(scope="module")
+def model_dir(tmp_path_factory, lexicon):
+    from zhuyin_rescore.charvocab import CharVocab
+    from zhuyin_rescore.readlm import VOCAB, build_model, syllable_vocab
+
+    if not VOCAB.exists():
+        pytest.skip("character vocabulary not built")
+    out = tmp_path_factory.mktemp("readlm")
+    syls = syllable_vocab(lexicon)
+    n_chars = len(CharVocab.load(VOCAB))
+    cfg = {"arm": "C", "d": 32, "layers": 1, "heads": 2, "ctx": 64, "modern": True}
+    torch.manual_seed(0)
+    model = build_model(
+        cfg["arm"], n_chars, len(syls), cfg["d"], cfg["layers"], cfg["heads"], cfg["ctx"], 0, True
+    )
+    torch.save(model.state_dict(), out / "model.pt")
+    (out / "config.json").write_text(json.dumps(cfg | {"n_chars": n_chars, "n_syls": len(syls)}))
+    (out / "syllables.json").write_text(json.dumps(syls, ensure_ascii=False))
+    shutil.copy(VOCAB, out / "vocab.json")
+    return out
+
+
+@pytest.fixture(scope="module")
+def lead(model_dir, lexicon):
+    from zhuyin_rescore.readlm import ReadLMLead
+
+    return ReadLMLead(model_dir, lexicon, device="cuda" if torch.cuda.is_available() else "cpu")
+
+
+DAN_WO = ["ㄉㄢˋ", "ㄨㄛˇ"]
+
+
+def test_decode_reads_every_syllable(lead):
+    out = lead.decode("今天", DAN_WO)
+    assert out and all(len(t) == 2 for t, _ in out)
+    assert [x for _, x in out] == sorted((x for _, x in out), reverse=True)
+
+
+def test_locked_phrase_stays(lead):
+    out = lead.decode("", DAN_WO, locks=((0, 1, "彈"),))
+    assert out and all(t.startswith("彈") for t, _ in out)
+
+
+def test_learned_phrase_wins(lead):
+    from zhuyin_ime.userstore import UserStore
+
+    user = UserStore()
+    for _ in range(3):
+        user.learn([("彈我", tuple(DAN_WO), "")])
+    assert lead.decode("", DAN_WO, user=user)[0][0] == "彈我"
+
+
+def test_model_led_mode_shows_the_model_text(lead, lexicon):
+    from zhuyin_ime.memory import TextMemory
+    from zhuyin_ime.server import Reranker
+
+    class Engine:
+        user = None
+        memory = TextMemory()
+
+        def model_led(self):
+            return True
+
+    class WarmOnly:
+        """Only the reranker thread's warm up call; the engine has no n-gram,
+        so the fused path would fail."""
+
+        def score_cached(self, context, texts):
+            return [0.0] * len(texts)
+
+    rr = Reranker(WarmOnly(), Engine(), lead=lead)
+    kind, best = rr.choose("今天", ["但我"], DAN_WO, ((0, 1, "彈"),))
+    assert kind == "readlm" and best.startswith("彈") and len(best) == 2
