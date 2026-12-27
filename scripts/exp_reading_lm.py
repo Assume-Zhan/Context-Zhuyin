@@ -317,6 +317,130 @@ def mix(args) -> None:
     print(json.dumps(stats), flush=True)
 
 
+def iter_heldout(source: str):
+    """Documents that no training folder holds: news shard 2 (the phase 0
+    shard), the newest wiki articles and the hashed heldout web pages."""
+    import pyarrow.parquet as pq
+
+    from build_corpus import _clean_doc, bucket, is_taiwan_host
+    from fetch_corpora import SOURCES, download
+
+    if source == "news":
+        pf = pq.ParquetFile(download("news", "data/train-00002-of-00005.parquet"))
+        i = 0
+        for g in range(pf.num_row_groups):
+            for text in pf.read_row_group(g, columns=["text"])["text"].to_pylist():
+                doc = _clean_doc((f"news-00002-{i:06d}", "news", None, text or ""))
+                i += 1
+                if doc:
+                    yield doc["id"], doc["text"]
+        return
+    _, files = SOURCES[source]
+    paths = [download(source, f) for f in files]
+    if source == "wiki":
+        ids = np.sort(np.concatenate([pq.read_table(f, columns=["id"])["id"].to_numpy() for f in paths]))
+        held_min = int(ids[int(len(ids) * 0.98)])
+        for f in reversed(paths):
+            pf = pq.ParquetFile(f)
+            for g in range(pf.num_row_groups):
+                t = pf.read_row_group(g, columns=["id", "text"])
+                for pid, text in zip(t["id"].to_pylist(), t["text"].to_pylist(), strict=True):
+                    if int(pid) < held_min:
+                        continue
+                    lines = [ln for ln in (text or "").splitlines()[1:] if not ln.lstrip().startswith("#")]
+                    doc = _clean_doc((f"wiki-{int(pid)}", "wiki", None, "\n".join(lines)))
+                    if doc and len(doc["text"]) >= 300:
+                        yield doc["id"], doc["text"]
+        return
+    seen_urls: set[str] = set()
+    for f in paths:
+        pf = pq.ParquetFile(f)
+        for g in range(pf.num_row_groups):
+            t = pf.read_row_group(g, columns=["url", "text"])
+            for url, text in zip(t["url"].to_pylist(), t["text"].to_pylist(), strict=True):
+                if not url or url in seen_urls or not is_taiwan_host(url):
+                    continue
+                seen_urls.add(url)
+                doc_id = f"web-{zlib.crc32(url.encode()):08x}-{len(seen_urls)}"
+                if bucket(doc_id, 50) != 0:
+                    continue
+                doc = _clean_doc((doc_id, "web", 2025, text or ""))
+                if doc:
+                    yield doc["id"], doc["text"]
+
+
+def ctxset(args) -> None:
+    """Clauses with up to --context-chars of the preceding document text and
+    g2pW readings, from documents no model trained on."""
+    import resource
+
+    from zhuyin_rescore.textproc import extract_examples, g2pw_readings
+    from zhuyin_rescore.zhuyin import normalize
+
+    rng = random.Random(0)
+    lex = _lexicon()
+    used = eval_clauses()
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    meta = {}
+
+    def collect(source: str) -> tuple[list[dict], int]:
+        picked, docs = [], 0
+        docs_iter = iter_heldout(source)
+        for doc_id, text in docs_iter:
+            if rng.random() > args.doc_share:
+                continue
+            exs = [
+                (c, ctx)
+                for c, ctx in extract_examples(text, 5, 20, args.context_chars)
+                if c not in used and len(ctx) >= args.min_context
+            ]
+            for c, ctx in rng.sample(exs, min(len(exs), 2)):
+                used.add(c)
+                picked.append({"id": f"{doc_id}-{len(picked)}", "context": ctx, "text": c})
+            docs += 1
+            if len(picked) >= args.n * 1.15:
+                break
+        docs_iter.close()  # drop the source tables before the g2pW model loads
+        return picked, docs
+
+    for source in args.sources:
+        if (out_dir / f"{source}.jsonl").exists():
+            continue
+        picked, docs = collect(source)
+        readings = g2pw_readings([r["text"] for r in picked], args.g2pw_dir, workers=args.workers)
+        rows, dropped, differ, chars = [], 0, 0, 0
+        for r, reading in zip(picked, readings, strict=True):
+            try:
+                full = [normalize(x) for x in reading]
+            except (ValueError, TypeError, AttributeError):
+                dropped += 1
+                continue
+            if len(full) != len(r["text"]):
+                dropped += 1
+                continue
+            mine = annotate(lex, r["context"] + r["text"])[len(r["context"]) :]
+            differ += sum(a != b for a, b in zip(mine, full, strict=True))
+            chars += len(full)
+            rows.append(r | {"zhuyin_full": full, "dict_full": mine})
+            if len(rows) >= args.n:
+                break
+        with open(out_dir / f"{source}.jsonl", "w", encoding="utf-8") as f:
+            for r in rows:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        meta[source] = {
+            "rows": len(rows),
+            "docs_seen": docs,
+            "dropped_g2pw": dropped,
+            "avg_context": round(float(np.mean([len(r["context"]) for r in rows])), 1),
+            "dict_vs_g2pw_differ": round(differ / max(chars, 1), 4),
+            "peak_rss_mb": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024,
+        }
+        print(source, json.dumps(meta[source]), flush=True)
+    old = json.loads((out_dir / "meta.json").read_text()) if (out_dir / "meta.json").exists() else {}
+    (out_dir / "meta.json").write_text(json.dumps(old | meta, indent=1))
+
+
 # --------------------------------------------------------------------- model
 def rope_tables(t: int, dim: int, device) -> tuple:
     import torch
@@ -1267,6 +1391,15 @@ def main() -> None:
     p.add_argument("--sources", nargs="+", default=["news1"], help="news1, or build_corpus sources")
     p.add_argument("--out", default=str(DATA))
     p.add_argument("--max-docs", type=int, default=400_000)
+    cs = sub.add_parser("ctxset")
+    cs.add_argument("--out", default="data/ctx-eval")
+    cs.add_argument("--sources", nargs="+", default=["news", "wiki", "web"])
+    cs.add_argument("--n", type=int, default=600, help="clauses per source")
+    cs.add_argument("--context-chars", type=int, default=200)
+    cs.add_argument("--min-context", type=int, default=20, help="skip clauses near the document start")
+    cs.add_argument("--doc-share", type=float, default=0.2, help="share of documents sampled")
+    cs.add_argument("--g2pw-dir", default="/cache/huggingface/g2pw/G2PWModel/")
+    cs.add_argument("--workers", type=int, default=1, help="g2pW processes, each loads its own model")
     mx = sub.add_parser("mix")
     mx.add_argument("--base", default="data/readlm_big")
     mx.add_argument("--out", required=True)
@@ -1339,6 +1472,7 @@ def main() -> None:
         "teacher": teacher_probe,
         "prep": prep,
         "mix": mix,
+        "ctxset": ctxset,
         "train": train,
         "eval": evaluate_arms,
         "memory": memory_cases,
