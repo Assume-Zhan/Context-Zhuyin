@@ -32,6 +32,7 @@ import math
 import multiprocessing as mp
 import random
 import time
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -186,6 +187,133 @@ def prep(args) -> None:
         "seconds": round(time.time() - t0),
     }
     (data / "stats.json").write_text(json.dumps(stats | {"sources": args.sources}, indent=1))
+    print(json.dumps(stats), flush=True)
+
+
+def _init_strict(eval_clauses: set[str]) -> None:
+    global _EVAL_LONG
+    _init_worker(eval_clauses)
+    # Short clauses are common phrases that any corpus holds; long ones identify a source.
+    _EVAL_LONG = [c for c in eval_clauses if len(c) >= 10]
+
+
+def _encode_strict(text: str):
+    """As _encode_doc, but also drop a document that contains an evaluation
+    clause anywhere, not only as a whole clause (Common Voice sentences may
+    come from Wikipedia)."""
+    if any(c in text for c in _EVAL_LONG):
+        return "leak"
+    return _encode_doc(text)
+
+
+def iter_new_source(source: str, keep: float):
+    """Stream cleaned train documents of wiki or web, file by file and row
+    group by row group, without the heldout documents of build_corpus.py.
+    keep: the hashed share of documents to keep, spread over the source."""
+    import pyarrow.parquet as pq
+
+    from build_corpus import SOURCES, _clean_doc, bucket, is_taiwan_host
+    from fetch_corpora import download
+
+    _, files = SOURCES[source]
+    paths = [download(source, f) for f in files]
+    cut = int(keep * 10_000)
+    if source == "wiki":
+        ids = np.sort(np.concatenate([pq.read_table(f, columns=["id"])["id"].to_numpy() for f in paths]))
+        held_min = int(ids[int(len(ids) * 0.98)])  # newest 2 percent: build_corpus heldout pool
+        for f in paths:
+            pf = pq.ParquetFile(f)
+            for g in range(pf.num_row_groups):
+                t = pf.read_row_group(g, columns=["id", "text"])
+                for pid, text in zip(t["id"].to_pylist(), t["text"].to_pylist(), strict=True):
+                    doc_id = f"wiki-{int(pid)}"
+                    if int(pid) >= held_min or bucket(doc_id, 10_000) >= cut:
+                        continue
+                    lines = [ln for ln in (text or "").splitlines()[1:] if not ln.lstrip().startswith("#")]
+                    doc = _clean_doc((doc_id, "wiki", None, "\n".join(lines)))
+                    if doc:
+                        yield doc["text"]
+        return
+    seen_urls: set[str] = set()
+    seen_lines: set[int] = set()
+    for f in paths:
+        pf = pq.ParquetFile(f)
+        for g in range(pf.num_row_groups):
+            t = pf.read_row_group(g, columns=["url", "text"])
+            for url, text in zip(t["url"].to_pylist(), t["text"].to_pylist(), strict=True):
+                if not url or url in seen_urls or not is_taiwan_host(url):
+                    continue
+                seen_urls.add(url)
+                doc_id = f"web-{zlib.crc32(url.encode()):08x}-{len(seen_urls)}"
+                if bucket(doc_id, 50) == 0 or bucket(doc_id, 10_000) >= cut:
+                    continue  # heldout, or not sampled
+                doc = _clean_doc((doc_id, "web", 2025, text or ""))
+                if not doc:
+                    continue
+                kept = []
+                for line in doc["text"].splitlines():  # site boilerplate: keep the first copy
+                    h = hash(line)
+                    if h not in seen_lines:
+                        seen_lines.add(h)
+                        kept.append(line)
+                body = "\n".join(kept)
+                if len(body) >= 100:
+                    yield body
+
+
+def mix(args) -> None:
+    """Add capped wiki and web text to an existing prepared folder."""
+    import shutil
+
+    lex = _lexicon()
+    syls = syllable_vocab(lex)
+    base = Path(args.base)
+    assert json.loads((base / "syllables.json").read_text()) == syls, "syllable vocabulary changed"
+    _ENC.update(vocab=CharVocab.load(VOCAB), syl={s: i for i, s in enumerate(syls)})
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    caps = {k: float(v) for k, v in (a.split("=") for a in args.add)}
+    keeps = {k: float(v) for k, v in (a.split("=") for a in args.keep)}
+    room = int(sum(caps.values())) + 1_000_000
+    new_c, new_s = np.empty(room, np.uint16), np.empty(room, np.uint16)
+    n, stats, t0 = 0, {}, time.time()
+    for source, cap in caps.items():
+        got = {"docs": 0, "chars": 0, "short": 0, "eval_leak": 0}
+        with mp.Pool(args.workers, initializer=_init_strict, initargs=(eval_clauses(),)) as pool:
+            for res in pool.imap(_encode_strict, iter_new_source(source, keeps[source]), chunksize=64):
+                if isinstance(res, str):
+                    got["eval_leak"] += 1
+                    continue
+                if res is None:
+                    got["short"] += 1
+                    continue
+                c, sy = res
+                k = min(len(c), room - n)
+                new_c[n : n + k], new_s[n : n + k] = c[:k], sy[:k]
+                n += k
+                got["docs"] += 1
+                got["chars"] += k
+                if got["chars"] >= cap:
+                    pool.terminate()
+                    break
+        got["reached_cap"] = got["chars"] >= cap
+        got["seconds"] = round(time.time() - t0)
+        stats[source] = got
+        print(source, json.dumps(got), flush=True)
+    data = np.load(base / "train.npz")
+    np.savez(
+        out / "train.npz",
+        chars=np.concatenate([data["chars"], new_c[:n]]),
+        syls=np.concatenate([data["syls"], new_s[:n]]),
+    )
+    base_chars = len(data["chars"])
+    del data
+    for name in ("val.npz", "syllables.json"):
+        shutil.copy(base / name, out / name)  # same validation set as the base
+    stats = {"base": str(base), "base_train_chars": base_chars, "added": stats, "keep": keeps}
+    stats["unk_char_share_added"] = float(np.mean(new_c[:n] == UNK))
+    stats["unk_syllable_share_added"] = float(np.mean(new_s[:n] == SYL_UNK))
+    (out / "stats.json").write_text(json.dumps(stats, indent=1))
     print(json.dumps(stats), flush=True)
 
 
@@ -1093,6 +1221,12 @@ def main() -> None:
     p.add_argument("--sources", nargs="+", default=["news1"], help="news1, or build_corpus sources")
     p.add_argument("--out", default=str(DATA))
     p.add_argument("--max-docs", type=int, default=400_000)
+    mx = sub.add_parser("mix")
+    mx.add_argument("--base", default="data/readlm_big")
+    mx.add_argument("--out", required=True)
+    mx.add_argument("--add", nargs="+", default=["wiki=2e8", "web=2e8"], help="source=character cap")
+    mx.add_argument("--keep", nargs="+", default=["wiki=0.25", "web=0.6"], help="source=hashed doc share")
+    mx.add_argument("--workers", type=int, default=6)
     t = sub.add_parser("train")
     t.add_argument("--arm", choices=["A", "B", "C", "D"], required=True)
     t.add_argument("--name", default="", help="output folder name (default: the arm)")
@@ -1155,6 +1289,7 @@ def main() -> None:
         "label": label,
         "teacher": teacher_probe,
         "prep": prep,
+        "mix": mix,
         "train": train,
         "eval": evaluate_arms,
         "memory": memory_cases,
