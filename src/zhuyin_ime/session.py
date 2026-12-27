@@ -109,13 +109,16 @@ class Engine:
         always_toned: bool = False,
         gate_margin: float | None = None,
         memory: TextMemory | None = None,
+        context_chars: int = 64,
     ):
         """user: phrases learned from picks; None turns learning off.
         always_toned: the user always types tones, so Space is tone 1;
         otherwise this is guessed from what was typed.
         gate_margin: do not ask the reranker about a segment whose best
         decoder candidate leads the second by this much; None: always ask.
-        memory: recent text for the model led mode."""
+        memory: recent text for the model led mode.
+        context_chars: characters of the text before a segment that the
+        decoder and the reranker are given (the session keeps HISTORY_CHARS)."""
         if lexicon.condition != "mixed":
             raise ValueError("the IME needs a lexicon built with condition='mixed'")
         self.lexicon = lexicon
@@ -127,6 +130,7 @@ class Engine:
         self.always_toned = always_toned
         self.gate_margin = gate_margin
         self.memory = memory
+        self.context_chars = min(context_chars, HISTORY_CHARS)
 
     def model_led(self) -> bool:
         return self.memory is not None and self.memory.enabled
@@ -187,7 +191,8 @@ class Session:
                         (s - start, e - start, p) for (s, e), p in self.locks.items() if start <= s < e <= i
                     )
                 )
-                context, syls = (self.history + text)[-64:], self.syllables[start:i]
+                context = (self.history + text)[-self.engine.context_chars :]
+                syls = self.syllables[start:i]
                 key = (context, tuple(syls), locks)
                 seg = self.segments.get(key)
                 if seg is None:

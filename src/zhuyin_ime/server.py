@@ -151,7 +151,7 @@ class Reranker:
             own = self.lead.decode(prompt, syllables, locks, user=user, history=history)
             best = next((t for t, _ in own if keeps_locks(t, locks)), None)
             return "readlm", best or (decoder_texts[0] if decoder_texts else "")
-        context = history[-64:]
+        context = history[-self.engine.context_chars :]
         kind, texts = self.pool.build(decoder_texts, syllables, toned)
         texts = [t for t in texts if keeps_locks(t, locks)]
         known = len(texts)
@@ -296,7 +296,7 @@ class Connection:
             # A commit or a line end; a deleted character (BackSpace in the
             # application, often held down) leaves the cache to the next rerank.
             if new != history and not history.startswith(new):
-                self.reranker.warm(new[-64:])
+                self.reranker.warm(new[-self.session.engine.context_chars :])
             if changed and self.session.syllables:
                 self.reranker.request(self)
         return st
@@ -308,7 +308,8 @@ class Connection:
             return {"available": False}
         status = memory.control(action)
         if action in ("on", "clear") and memory.enabled:
-            self.reranker.warm(self.session.history[-64:])  # also drops cleared text from the GPU
+            # Also drops cleared text from the GPU.
+            self.reranker.warm(self.session.history[-self.session.engine.context_chars :])
         return {"available": True, **status}
 
     def serve(self) -> None:
@@ -486,6 +487,13 @@ def main() -> None:
         help="model led mode with this reading LM folder alone (outputs/readlm/<name>) instead of "
         "the reranker searching with the n-gram; needs --reranker and --memory",
     )
+    ap.add_argument(
+        "--context-chars",
+        type=int,
+        default=200,
+        help="characters of preceding text given to the decoder and the reranker (at most 200); "
+        "200 rather than 64: -0.10 pts CER in the model led mode for about 12 ms more",
+    )
     ap.add_argument("--nice", type=int, default=5, help="lower the process priority")
     args = ap.parse_args()
 
@@ -501,6 +509,7 @@ def main() -> None:
         always_toned=args.tones == "always",
         gate_margin=args.gate_margin or None,
         memory=TextMemory(args.memory) if args.memory else None,
+        context_chars=args.context_chars,
     )
     reranker = None
     if args.reranker:
