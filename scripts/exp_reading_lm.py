@@ -190,12 +190,44 @@ def prep(args) -> None:
 
 
 # --------------------------------------------------------------------- model
+def rope_tables(t: int, dim: int, device) -> tuple:
+    import torch
+
+    inv = 1.0 / (10000 ** (torch.arange(0, dim, 2, device=device).float() / dim))
+    f = torch.outer(torch.arange(t, device=device).float(), inv)
+    return f.cos(), f.sin()
+
+
+def apply_rope(x, cos, sin):
+    """x [b, h, t, dim]: rotate pairs (first half, second half) by position."""
+    import torch
+
+    a, b = x.float().chunk(2, -1)
+    return torch.cat([a * cos - b * sin, a * sin + b * cos], -1).type_as(x)
+
+
 def build_model(
-    arm: str, n_chars: int, n_syls: int, d: int, layers: int, heads: int, ctx: int, enc_layers: int = 0
+    arm: str,
+    n_chars: int,
+    n_syls: int,
+    d: int,
+    layers: int,
+    heads: int,
+    ctx: int,
+    enc_layers: int = 0,
+    modern: bool = False,
 ):
+    """modern: rotary positions instead of a position table, RMS-normed
+    queries and keys (QK-Norm), and a squared ReLU MLP."""
     import torch
     import torch.nn as nn
     import torch.nn.functional as F
+
+    class ReLU2(nn.Module):
+        """Squared ReLU, the modded-nanogpt MLP activation."""
+
+        def forward(self, x):
+            return x.relu().square()
 
     class Block(nn.Module):
         def __init__(self, causal: bool = True):
@@ -203,11 +235,16 @@ def build_model(
             self.causal = causal
             self.ln1, self.ln2 = nn.LayerNorm(d), nn.LayerNorm(d)
             self.qkv, self.proj = nn.Linear(d, 3 * d), nn.Linear(d, d)
-            self.ff = nn.Sequential(nn.Linear(d, 4 * d), nn.GELU(), nn.Linear(4 * d, d))
+            act = ReLU2() if modern else nn.GELU()
+            self.ff = nn.Sequential(nn.Linear(d, 4 * d), act, nn.Linear(4 * d, d))
 
-        def forward(self, x):
+        def forward(self, x, rope=None):
             b, t, _ = x.shape
             q, k, v = self.qkv(self.ln1(x)).view(b, t, 3, heads, d // heads).permute(2, 0, 3, 1, 4)
+            if modern:
+                q = F.rms_norm(q, (q.shape[-1],))
+                k = F.rms_norm(k, (k.shape[-1],))
+                q, k = apply_rope(q, *rope), apply_rope(k, *rope)
             y = F.scaled_dot_product_attention(q, k, v, is_causal=self.causal)
             x = x + self.proj(y.transpose(1, 2).reshape(b, t, d))
             return x + self.ff(self.ln2(x))
@@ -217,7 +254,7 @@ def build_model(
             super().__init__()
             self.arm = arm
             self.chars = nn.Embedding(n_chars, d)
-            self.pos = nn.Embedding(ctx, d)
+            self.pos = None if modern else nn.Embedding(ctx, d)
             n_syl_inputs = {"A": 0, "B": 1, "C": 1 + LOOKAHEAD, "D": 0}[arm]
             self.syls = nn.ModuleList(nn.Embedding(n_syls, d) for _ in range(n_syl_inputs))
             self.blocks = nn.ModuleList(Block() for _ in range(layers))
@@ -238,19 +275,62 @@ def build_model(
             the syllable of the next character at each position and those typed
             after the last one."""
             t = chars.shape[1]
-            x = self.chars(chars) + self.pos(torch.arange(t, device=chars.device))
+            x = self.chars(chars)
+            rope = None
+            if modern:
+                rope = rope_tables(t, d // heads, chars.device)
+            else:
+                x = x + self.pos(torch.arange(t, device=chars.device))
             if self.arm == "D":
                 h = self.syl_emb(syls) + self.syl_pos(torch.arange(syls.shape[1], device=syls.device))
+                assert not modern, "arm D keeps the position table"
                 for block in self.encoder:
                     h = block(h)
                 x = x + h[:, :t]
             for i, emb in enumerate(self.syls):
                 x = x + emb(syls[..., i])
             for block in self.blocks:
-                x = block(x)
+                x = block(x, rope)
             return self.ln(x) @ self.chars.weight.T
 
     return ReadLM()
+
+
+def newton_schulz(g, steps: int = 5):
+    """Approximately orthogonalize a 2D update (Muon's quintic iteration)."""
+    a, b, c = 3.4445, -4.7750, 2.0315
+    x = g.bfloat16()
+    tall = x.size(0) > x.size(1)
+    if tall:
+        x = x.T
+    x = x / (x.norm() + 1e-7)
+    for _ in range(steps):
+        m = x @ x.T
+        x = a * x + (b * m + c * m @ m) @ x
+    return (x.T if tall else x).type_as(g)
+
+
+def make_muon(params, lr: float, momentum: float = 0.95):
+    """Muon (Keller Jordan): Nesterov momentum, then an orthogonalized step,
+    for the hidden 2D weights only."""
+    import torch
+
+    class Muon(torch.optim.Optimizer):
+        def __init__(self):
+            super().__init__(params, {"lr": lr, "momentum": momentum})
+
+        @torch.no_grad()
+        def step(self):
+            for g in self.param_groups:
+                for p in g["params"]:
+                    if p.grad is None:
+                        continue
+                    buf = self.state[p].setdefault("buf", torch.zeros_like(p.grad))
+                    buf.lerp_(p.grad, 1 - g["momentum"])
+                    u = newton_schulz(p.grad.lerp(buf, g["momentum"]))
+                    p.add_(u, alpha=-g["lr"] * max(1.0, p.size(0) / p.size(1)) ** 0.5)
+
+    return Muon()
 
 
 def syllable_inputs(syls: np.ndarray, rng: np.random.Generator | None) -> np.ndarray:
@@ -283,8 +363,9 @@ def train(args) -> None:
         init = json.loads((OUT / args.init / "config.json").read_text())
         for k in ("arm", "d", "layers", "heads", "ctx", "enc_layers"):
             setattr(args, k, init[k])
+        args.modern = bool(init.get("modern"))
     model = build_model(
-        args.arm, n_chars, n_syls, args.d, args.layers, args.heads, args.ctx, args.enc_layers
+        args.arm, n_chars, n_syls, args.d, args.layers, args.heads, args.ctx, args.enc_layers, args.modern
     ).cuda()
     if args.init:
         model.load_state_dict(torch.load(OUT / args.init / "model.pt", map_location="cuda"))
@@ -302,7 +383,7 @@ def train(args) -> None:
         kd_row = np.full(len(chars), -1, np.int32)  # position -> label row
         kd_row[pos] = np.arange(len(pos), dtype=np.int32)
         frozen = build_model(
-            args.arm, n_chars, n_syls, args.d, args.layers, args.heads, args.ctx, args.enc_layers
+            args.arm, n_chars, n_syls, args.d, args.layers, args.heads, args.ctx, args.enc_layers, args.modern
         ).cuda()
         frozen.load_state_dict(model.state_dict())
         frozen.eval().requires_grad_(False)
@@ -320,7 +401,19 @@ def train(args) -> None:
             hmask[i, ids] = True
         hmask = hmask.cuda()
     params = sum(p.numel() for p in model.parameters())
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.1, betas=(0.9, 0.95))
+    opts = []
+    if args.muon:
+        # Muon for the hidden matrices; embeddings, the tied head, norms and biases stay on AdamW.
+        hidden = [p for n, p in model.named_parameters() if p.ndim == 2 and ".blocks." in f".{n}"]
+        ids = {id(p) for p in hidden}
+        rest = [p for p in model.parameters() if id(p) not in ids]
+        opts.append(make_muon(hidden, args.muon))
+    else:
+        rest = list(model.parameters())
+    opts.append(torch.optim.AdamW(rest, lr=args.lr, weight_decay=0.1, betas=(0.9, 0.95)))
+    for o in opts:
+        for g in o.param_groups:
+            g["base_lr"] = g["lr"]
     span = args.ctx + 1 + LOOKAHEAD
 
     def batch(c, s, size, r, limit=None, focus=0):
@@ -385,6 +478,8 @@ def train(args) -> None:
                 "alpha",
                 "labels",
                 "homophone",
+                "modern",
+                "muon",
             )
         }
         config |= {
@@ -398,10 +493,11 @@ def train(args) -> None:
 
     t0 = time.time()
     for step in range(1, args.steps + 1):
-        lr = args.lr * min(1.0, step / args.warmup)
-        lr *= 0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * min(1.0, step / args.steps)))
-        for g in opt.param_groups:
-            g["lr"] = lr
+        scale = min(1.0, step / args.warmup)
+        scale *= 0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * min(1.0, step / args.steps)))
+        for o in opts:
+            for g in o.param_groups:
+                g["lr"] = g["base_lr"] * scale
         x, y, si = batch(chars, syls, args.batch, rng, region, int(args.focus))
         with torch.autocast("cuda", dtype=torch.bfloat16):
             logits = model(x, si).float()
@@ -430,10 +526,12 @@ def train(args) -> None:
             soft = -(target * mine).sum(-1)
             mix = torch.where(has, (1 - args.kd) * ce + args.kd * soft, ce)
             loss = mix.mean()
-        opt.zero_grad(set_to_none=True)
+        for o in opts:
+            o.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        opt.step()
+        for o in opts:
+            o.step()
         if step % args.eval_every == 0 or step == args.steps:
             row = {"step": step, "train": round(loss.item(), 4), "val": round(evaluate(), 4)}
             row["tok_per_s"] = round(step * args.batch * args.ctx / (time.time() - t0))
@@ -468,6 +566,7 @@ class Converter:
             cfg["heads"],
             cfg["ctx"],
             cfg.get("enc_layers", 0),
+            bool(cfg.get("modern")),
         )
         self.model.load_state_dict(torch.load(OUT / name / "model.pt", map_location="cpu"))
         self.model.to(device).eval()
@@ -1018,6 +1117,8 @@ def main() -> None:
     t.add_argument("--focus-share", type=float, default=1 / 3, help="share of windows from the focus")
     t.add_argument("--warmup", type=int, default=300)
     t.add_argument("--homophone", action="store_true", help="loss over the typed syllable's homophones")
+    t.add_argument("--modern", action="store_true", help="rotary positions, QK-Norm, squared ReLU")
+    t.add_argument("--muon", type=float, default=0.0, help="Muon lr for hidden matrices (0: AdamW)")
     t.add_argument("--save-every", type=int, default=0, help="also keep a checkpoint every n steps")
     e = sub.add_parser("eval")
     e.add_argument("--arms", nargs="+", default=["A", "B", "C"])
