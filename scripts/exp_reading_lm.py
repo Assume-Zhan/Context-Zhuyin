@@ -706,6 +706,22 @@ class Converter:
         data = Path(cfg.get("data", DATA))
         self.syl = {s: i for i, s in enumerate(json.loads((data / "syllables.json").read_text()))}
         self._allowed: dict[str, tuple[list[str], np.ndarray, np.ndarray]] = {}
+        self._words: dict[tuple[str, ...], dict[str, int]] = {}
+
+    def word_bonus(
+        self, syllables: list[str], j: int, text: str, word: tuple[float, float], free: int = 0
+    ) -> float:
+        """Bonus for the longest dictionary word ending at syllable j that
+        starts at or after free (words already credited do not overlap)."""
+        for k in range(min(j + 1 - free, self.lex.max_len), 1, -1):  # longest word first
+            span = tuple(syllables[j - k + 1 : j + 1])
+            words = self._words.get(span)
+            if words is None:
+                words = self._words[span] = dict(self.lex.lookup_span(span))
+            freq = words.get(text[-k:])
+            if freq is not None:
+                return word[0] + word[1] * math.log1p(freq)
+        return 0.0
 
     def allowed(self, syllable: str):
         if syllable not in self._allowed:
@@ -723,10 +739,14 @@ class Converter:
         reading: float,
         cache: tuple[float, float] = (0.0, 0.0),
         memory: str | None = None,
+        word: tuple[float, float] = (0.0, 0.0),
     ) -> str:
         """cache (u, v): a character that occurs in memory (default: the
         context) gains u, plus v for every further character of a string of
-        memory that it ends (at most four)."""
+        memory that it ends (at most four). word (a, b): a character that
+        ends a dictionary word of two or more characters read as the typed
+        syllables gains a + b * log(1 + freq) of the longest such word; a
+        credited word's characters are not credited again."""
         import torch
 
         memory = context if memory is None else memory
@@ -735,10 +755,12 @@ class Converter:
         ctx_syl = [SYL_LIT] + encode_syllables(self.syl, annotate(self.lex, context), context)
         typed = [self.syl.get(s, SYL_UNK) for s in syllables]
         hyps: list[tuple[str, float, list[int]]] = [("", 0.0, [])]
+        free = [0]  # per hypothesis: first syllable not inside a credited word
         for j, s in enumerate(syllables):
             chars, ids, rterm = self.allowed(s)
             if not len(ids):
                 hyps = [(t + "?", x, h + [UNK]) for t, x, h in hyps]
+                free = [j + 1] * len(hyps)
                 continue
             seqs = [ctx_ids + h for _, _, h in hyps]
             sy = ctx_syl + typed[:j] + typed[j:] + [SYL_NONE] * (LOOKAHEAD + 1)
@@ -760,10 +782,20 @@ class Converter:
                 total = total + np.array(
                     [[cache_bonus(memory, (context + t)[-3:], c, cache) for c in chars] for t, _, _ in hyps]
                 )
+            bonus = None
+            if any(word) and j:
+                bonus = np.array(
+                    [
+                        [self.word_bonus(syllables, j, t + c, word, f) for c in chars]
+                        for (t, _, _), f in zip(hyps, free, strict=True)
+                    ]
+                )
+                total = total + bonus
             best = np.argsort(-total, axis=None)[:beam]
+            picked = [divmod(int(b), len(ids)) for b in best]
+            free = [j + 1 if bonus is not None and bonus[h, e] else free[h] for h, e in picked]
             hyps = [
-                (hyps[h][0] + chars[e], float(total[h, e]), hyps[h][2] + [int(ids[e])])
-                for h, e in (divmod(int(b), len(ids)) for b in best)
+                (hyps[h][0] + chars[e], float(total[h, e]), hyps[h][2] + [int(ids[e])]) for h, e in picked
             ]
         return hyps[0][0]
 
@@ -792,14 +824,22 @@ def evaluate_arms(args) -> None:
     test = {n: r[args.tune :] for n, r in rows.items()}
     result: dict = {"tune_rows": args.tune, "test_rows": {n: len(r) for n, r in test.items()}, "arms": {}}
     per_clause: dict = {}
+    convs: dict[str, Converter] = {}
     for arm in args.arms:
-        conv = Converter(arm)
+        # "name+a,b": the same model decoded with dictionary word bonus (a, b).
+        name, _, bonus = arm.partition("+")
+        word = tuple(float(x) for x in bonus.split(",")) if bonus else (0.0, 0.0)
+        conv = convs.setdefault(name, Converter(name))
 
-        def run(sets, beam, w, conv=conv):
+        def run(sets, beam, w, conv=conv, word=word):
             out = {}
             for name, rs in sets.items():
                 out[name] = [
-                    errors(conv.decode(r["context"][-64:], r["zhuyin_full"], beam, w), r["text"]) for r in rs
+                    errors(
+                        conv.decode(r["context"][-args.context :], r["zhuyin_full"], beam, w, word=word),
+                        r["text"],
+                    )
+                    for r in rs
                 ]
             return out
 
@@ -1260,6 +1300,7 @@ def main() -> None:
     e.add_argument("--tune", type=int, default=200, help="rows per set used to choose the reading weight")
     e.add_argument("--weights", type=float, nargs="+", default=[0.0, 0.5, 1.0])
     e.add_argument("--out", default="eval.json")
+    e.add_argument("--context", type=int, default=64, help="characters of preceding text given")
     m = sub.add_parser("memory")
     m.add_argument("--arms", nargs="+", required=True)
     m.add_argument("--beam", type=int, default=8)
