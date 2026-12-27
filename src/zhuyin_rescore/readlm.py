@@ -117,6 +117,22 @@ def build_model(
             x = x + self.proj(y.transpose(1, 2).reshape(b, t, d))
             return x + self.ff(self.ln2(x))
 
+        def cached(self, x, rope, past: list):
+            """As forward, after the keys and values in past (pairs of
+            [1 or b, heads, n, dh]); with past, x is one position per row.
+            Also returns this call's keys and values."""
+            b, t, _ = x.shape
+            q, k, v = self.qkv(self.ln1(x)).view(b, t, 3, heads, d // heads).permute(2, 0, 3, 1, 4)
+            if modern:
+                q = F.rms_norm(q, (q.shape[-1],))
+                k = F.rms_norm(k, (k.shape[-1],))
+                q, k = apply_rope(q, *rope), apply_rope(k, *rope)
+            keys = torch.cat([pk.expand(b, -1, -1, -1) for pk, _ in past] + [k], 2)
+            values = torch.cat([pv.expand(b, -1, -1, -1) for _, pv in past] + [v], 2)
+            y = F.scaled_dot_product_attention(q, keys, values, is_causal=not past)
+            x = x + self.proj(y.transpose(1, 2).reshape(b, t, d))
+            return x + self.ff(self.ln2(x)), (k, v)
+
     class ReadLM(nn.Module):
         def __init__(self):
             super().__init__()
@@ -137,7 +153,7 @@ def build_model(
                 if isinstance(m, nn.Linear):
                     nn.init.zeros_(m.bias)
 
-        def forward(self, chars, syls=None):
+        def forward(self, chars, syls=None, last: bool = False):
             """chars [b, t]; syls [b, t, k]: syllable of the next character
             and the k - 1 after it at each position. Arm D: syls [b, s], s >= t,
             the syllable of the next character at each position and those typed
@@ -159,7 +175,30 @@ def build_model(
                 x = x + emb(syls[..., i])
             for block in self.blocks:
                 x = block(x, rope)
+            if last:  # decoding needs the next character only
+                x = x[:, -1:]
             return self.ln(x) @ self.chars.weight.T
+
+        def extend(self, chars, syls, start: int, past: list | None = None):
+            """Logits after the last of chars [b, t] at positions start.., given
+            past: per block, a list of (keys, values) for positions 0..start-1
+            (batch 1 or b); then t must be 1. Returns the logits [b, n_chars]
+            and per block the keys and values of these positions. Arm C only."""
+            t = chars.shape[1]
+            x = self.chars(chars)
+            rope = None
+            if modern:
+                cos, sin = rope_tables(start + t, d // heads, chars.device)
+                rope = (cos[start:], sin[start:])
+            else:
+                x = x + self.pos(torch.arange(start, start + t, device=chars.device))
+            for i, emb in enumerate(self.syls):
+                x = x + emb(syls[..., i])
+            new = []
+            for i, block in enumerate(self.blocks):
+                x, kv = block.cached(x, rope, past[i] if past else [])
+                new.append(kv)
+            return (self.ln(x[:, -1]) @ self.chars.weight.T), new
 
     return ReadLM()
 
@@ -318,6 +357,12 @@ class ReadLM:
         ctx_syl = [SYL_LIT] + encode_syllables(self.syl, annotate(self.lex, context), context)
         typed = [self.syl.get(s, SYL_UNK) for s in syllables]
         sy = ctx_syl + typed + [SYL_NONE] * (LOOKAHEAD + 1)
+        n_ctx = len(ctx_ids)
+        # Keys and values of the context once, then one position per
+        # hypothesis and syllable; else every step reads everything again.
+        cached = self.arm == "C" and n_ctx + len(syllables) <= self.ctx
+        if cached:
+            state = self._start(ctx_ids, sy)
         hyps: list[tuple[str, float, list[int]]] = [("", 0.0, [])]
         free = [0]  # per hypothesis: first syllable not inside a credited word
         for j, s in enumerate(syllables):
@@ -325,17 +370,22 @@ class ReadLM:
             if not len(ids):
                 hyps = [(t + "?", x, h + [UNK]) for t, x, h in hyps]
                 free = [j + 1] * len(hyps)
+                if cached and j + 1 < len(syllables):
+                    state = self._advance(state, list(range(len(hyps))), [UNK] * len(hyps), n_ctx + j, sy)
                 continue
-            seqs = [ctx_ids + h for _, _, h in hyps]
-            keep = min(len(seqs[0]), self.ctx)
-            x = torch.tensor([q[-keep:] for q in seqs], device=self.device)
-            sa = np.array([sy[len(seqs[0]) - keep : len(seqs[0]) + 1 + LOOKAHEAD]])
-            si = torch.from_numpy(syllable_inputs(sa, None)).to(self.device).expand(len(seqs), -1, -1)
-            if self.arm == "D":
-                sd = np.array([sy[len(seqs[0]) - keep + 1 :]], dtype=np.int64)
-                si = torch.from_numpy(sd).to(self.device).expand(len(seqs), -1)
             with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-                logits = self.model(x, si)[:, -1].float()
+                if cached:
+                    logits = state[0].float()
+                else:
+                    seqs = [ctx_ids + h for _, _, h in hyps]
+                    keep = min(len(seqs[0]), self.ctx)
+                    x = torch.tensor([q[-keep:] for q in seqs], device=self.device)
+                    sa = np.array([sy[len(seqs[0]) - keep : len(seqs[0]) + 1 + LOOKAHEAD]])
+                    si = torch.from_numpy(syllable_inputs(sa, None)).to(self.device).expand(len(seqs), -1, -1)
+                    if self.arm == "D":
+                        sd = np.array([sy[len(seqs[0]) - keep + 1 :]], dtype=np.int64)
+                        si = torch.from_numpy(sd).to(self.device).expand(len(seqs), -1)
+                    logits = self.model(x, si, last=True)[:, -1].float()
                 if self.narrow:
                     lp = torch.log_softmax(logits[:, ids], -1).cpu().numpy()
                 else:
@@ -364,7 +414,47 @@ class ReadLM:
             hyps = [
                 (hyps[h][0] + chars[e], float(total[h, e]), hyps[h][2] + [int(ids[e])]) for h, e in picked
             ]
+            if cached and j + 1 < len(syllables):
+                state = self._advance(
+                    state, [h for h, _ in picked], [int(ids[e]) for _, e in picked], n_ctx + j, sy
+                )
         return [(t, x) for t, x, _ in hyps]
+
+    def _start(self, ctx_ids: list[int], sy: list[int]):
+        """(logits for the first character [1, n], context keys and values
+        per block, no hypothesis keys yet)."""
+        import torch
+
+        n = len(ctx_ids)
+        x = torch.tensor([ctx_ids], device=self.device)
+        si = torch.from_numpy(syllable_inputs(np.array([sy[: n + 1 + LOOKAHEAD]]), None)).to(self.device)
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+            logits, kv = self.model.extend(x, si, 0)
+        return logits, kv, None
+
+    def _advance(self, state, parents: list[int], tokens: list[int], pos: int, sy: list[int]):
+        """Feed each kept hypothesis its newest character, at position pos,
+        after the keys and values of its parent hypothesis."""
+        import torch
+
+        _, ctx_kv, hyp_kv = state
+        idx = torch.tensor(parents, device=self.device)
+        if hyp_kv is not None:
+            hyp_kv = [(k.index_select(0, idx), v.index_select(0, idx)) for k, v in hyp_kv]
+        x = torch.tensor(tokens, device=self.device)[:, None]
+        si = torch.tensor(sy[pos + 1 : pos + 2 + LOOKAHEAD], device=self.device).view(1, 1, -1)
+        si = si.expand(len(tokens), -1, -1)
+        past = [
+            [c] + ([h] if hyp_kv is not None else []) for c, h in zip(ctx_kv, hyp_kv or ctx_kv, strict=True)
+        ]
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+            logits, new = self.model.extend(x, si, pos, past)
+        if hyp_kv is not None:
+            new = [
+                (torch.cat([k, nk], 2), torch.cat([v, nv], 2))
+                for (k, v), (nk, nv) in zip(hyp_kv, new, strict=True)
+            ]
+        return logits, ctx_kv, new
 
 
 class _NoPrefix:
