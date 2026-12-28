@@ -92,3 +92,12 @@ def test_model_led_mode_shows_the_model_text(lead, lexicon):
     rr = Reranker(WarmOnly(), Engine(), lead=lead)
     kind, best = rr.choose("今天", ["但我"], DAN_WO, ((0, 1, "彈"),))
     assert kind == "readlm" and best.startswith("彈") and len(best) == 2
+
+
+def test_score_matches_the_beam(lead):
+    m = lead.model
+    beam = m.decode("今天的天氣", DAN_WO + ["ㄏㄠˇ"], 8, 0.0)
+    texts = [t for t, _ in beam]
+    scores = m.score("今天的天氣", texts, DAN_WO + ["ㄏㄠˇ"])
+    for (_, want), got in zip(beam, scores, strict=True):
+        assert abs(want - got) < 0.05

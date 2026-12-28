@@ -129,7 +129,12 @@ def build_model(
                 q, k = apply_rope(q, *rope), apply_rope(k, *rope)
             keys = torch.cat([pk.expand(b, -1, -1, -1) for pk, _ in past] + [k], 2)
             values = torch.cat([pv.expand(b, -1, -1, -1) for _, pv in past] + [v], 2)
-            y = F.scaled_dot_product_attention(q, keys, values, is_causal=not past)
+            mask = None
+            if past and t > 1:  # every cached position, then causal among the new ones
+                n_past = keys.shape[2] - t
+                mask = torch.ones(t, n_past + t, dtype=torch.bool, device=x.device)
+                mask[:, n_past:] = torch.ones(t, t, dtype=torch.bool, device=x.device).tril()
+            y = F.scaled_dot_product_attention(q, keys, values, attn_mask=mask, is_causal=not past)
             x = x + self.proj(y.transpose(1, 2).reshape(b, t, d))
             return x + self.ff(self.ln2(x)), (k, v)
 
@@ -179,11 +184,12 @@ def build_model(
                 x = x[:, -1:]
             return self.ln(x) @ self.chars.weight.T
 
-        def extend(self, chars, syls, start: int, past: list | None = None):
+        def extend(self, chars, syls, start: int, past: list | None = None, every: bool = False):
             """Logits after the last of chars [b, t] at positions start.., given
             past: per block, a list of (keys, values) for positions 0..start-1
-            (batch 1 or b); then t must be 1. Returns the logits [b, n_chars]
-            and per block the keys and values of these positions. Arm C only."""
+            (batch 1 or b). Returns the logits [b, n_chars] ([b, t, n_chars]
+            with every) and per block the keys and values of these positions.
+            Arm C only."""
             t = chars.shape[1]
             x = self.chars(chars)
             rope = None
@@ -198,7 +204,7 @@ def build_model(
             for i, block in enumerate(self.blocks):
                 x, kv = block.cached(x, rope, past[i] if past else [])
                 new.append(kv)
-            return (self.ln(x[:, -1]) @ self.chars.weight.T), new
+            return (self.ln(x if every else x[:, -1]) @ self.chars.weight.T), new
 
     return ReadLM()
 
@@ -419,6 +425,31 @@ class ReadLM:
                     state, [h for h, _ in picked], [int(ids[e]) for _, e in picked], n_ctx + j, sy
                 )
         return [(t, x) for t, x, _ in hyps]
+
+    def score(self, context: str, texts: list[str], syllables: list[str]) -> list[float]:
+        """log P(text | context, typed syllables) of each text read as the
+        syllables: the context runs once, the texts in one batch after it."""
+        import torch
+
+        if not texts:
+            return []
+        ctx_ids = [BOS] + self.vocab.encode_chars(context)
+        ctx_syl = [SYL_LIT] + encode_syllables(self.syl, annotate(self.lex, context), context)
+        sy = ctx_syl + [self.syl.get(s, SYL_UNK) for s in syllables] + [SYL_NONE] * (LOOKAHEAD + 1)
+        n_ctx, n = len(ctx_ids), len(syllables)
+        if self.arm != "C" or n_ctx + n > self.ctx:
+            raise ValueError("score needs arm C and context plus input within the model's context")
+        ids = torch.tensor([self.vocab.encode_chars(t) for t in texts], device=self.device)  # [k, n]
+        first, ctx_kv, _ = self._start(ctx_ids, sy)
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+            lp = torch.log_softmax(first.float(), -1)[0, ids[:, 0]]
+            if n > 1:
+                si = torch.tensor([sy[n_ctx + i + 1 : n_ctx + i + 2 + LOOKAHEAD] for i in range(n - 1)])
+                si = si.to(self.device)[None].expand(len(texts), -1, -1)
+                logits, _ = self.model.extend(ids[:, :-1], si, n_ctx, [[kv] for kv in ctx_kv], every=True)
+                rest = torch.log_softmax(logits.float(), -1).gather(-1, ids[:, 1:, None])[..., 0]
+                lp = lp + rest.sum(-1)
+        return lp.cpu().tolist()
 
     def _start(self, ctx_ids: list[int], sy: list[int]):
         """(logits for the first character [1, n], context keys and values
