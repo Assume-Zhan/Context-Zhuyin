@@ -343,6 +343,7 @@ class ReadLM:
         locks: tuple[tuple[int, int, str], ...] = (),
         user=None,
         history: str = "",
+        ngram=None,
     ) -> list[tuple[str, float]]:
         """The beam after the last syllable, best first, as (text, score).
         cache (u, v): a character that occurs in memory (default: the
@@ -352,10 +353,14 @@ class ReadLM:
         syllables gains a + b * log(1 + freq) of the longest such word; a
         credited word's characters are not credited again. locks: (start,
         end, phrase) spans the user picked, kept as they are. user, history:
-        phrases learned from picks and the text before the input."""
+        phrases learned from picks and the text before the input.
+        ngram (model, weight): adds weight times the char n-gram's log score
+        of each character after the context and the hypothesis, and of the
+        end of the clause after the last one (as CharNgram.score_batch)."""
         import torch
 
         memory = context if memory is None else memory
+        ng_start = ngram[0].start_context(context) if ngram else ()
         fixed = {start + t: c for start, _, phrase in locks for t, c in enumerate(phrase)}
         spans = self.learned_spans(syllables, user) if user is not None else {}
 
@@ -397,6 +402,22 @@ class ReadLM:
                 else:
                     lp = torch.log_softmax(logits, -1)[:, ids].cpu().numpy()
             total = lp + reading * rterm + np.array([x for _, x, _ in hyps])[:, None]
+            learned = None
+            if any(i <= j < i + k for i, k in spans):
+                learned = np.array(
+                    [[self.user_bonus(spans, j, t + c, history) for c in chars] for t, _, _ in hyps]
+                )
+                total = total + learned
+            if ngram:
+                ng = self._ngram_scores(ngram[0], ng_start, hyps, chars, j == len(syllables) - 1)
+                if learned is not None:
+                    # A learned phrase is often one the n-gram has rarely seen:
+                    # its characters get the best n-gram score of the step (over
+                    # every hypothesis, since the phrase's own start may be what
+                    # the n-gram has not seen), so the n-gram cannot undo what
+                    # the user taught.
+                    ng = np.where(learned > 0, ng.max(), ng)
+                total = total + ngram[1] * ng
             if any(cache) and memory:
                 total = total + np.array(
                     [[cache_bonus(memory, (context + t)[-3:], c, cache) for c in chars] for t, _, _ in hyps]
@@ -410,10 +431,6 @@ class ReadLM:
                     ]
                 )
                 total = total + bonus
-            if any(i <= j < i + k for i, k in spans):
-                total = total + np.array(
-                    [[self.user_bonus(spans, j, t + c, history) for c in chars] for t, _, _ in hyps]
-                )
             best = np.argsort(-total, axis=None)[:beam]
             picked = [divmod(int(b), len(ids)) for b in best]
             free = [j + 1 if bonus is not None and bonus[h, e] else free[h] for h, e in picked]
@@ -425,6 +442,23 @@ class ReadLM:
                     state, [h for h, _ in picked], [int(ids[e]) for _, e in picked], n_ctx + j, sy
                 )
         return [(t, x) for t, x, _ in hyps]
+
+    @staticmethod
+    def _ngram_scores(model, start: tuple[int, ...], hyps, chars: list[str], last: bool) -> np.ndarray:
+        """[hypotheses, chars] n-gram log scores of each char after each
+        hypothesis, plus the end of the clause after it when last."""
+        from zhuyin_rescore.ngram import EOS
+
+        width = len(start)
+        ctx = np.array([(list(start) + model.ids(t))[-width:] for t, _, _ in hyps], dtype=np.int64)
+        w = np.array(model.ids("".join(chars)), dtype=np.int64)
+        rows = np.repeat(ctx, len(w), axis=0)
+        cols = np.tile(w, len(ctx))
+        out = model.logp(rows, cols)
+        if last:
+            after = np.concatenate([rows[:, 1:], cols[:, None]], axis=1)
+            out = out + model.logp(after, np.full(len(cols), EOS, dtype=np.int64))
+        return out.reshape(len(ctx), len(w))
 
     def score(self, context: str, texts: list[str], syllables: list[str]) -> list[float]:
         """log P(text | context, typed syllables) of each text read as the
@@ -512,13 +546,16 @@ class ReadLMLead:
         reading: float = 0.5,
         word: tuple[float, float] = (3.0, 0.0),
         context_chars: int = 200,
+        ngram=None,
     ):
         """Defaults: beam 8 and word bonus 3, chosen on data/dict-dev; reading
         weight 0.5, with which a model trained with --read-aug loses nothing
-        on dict-dev; 200 characters of context."""
+        on dict-dev; 200 characters of context. ngram: (CharNgram, weight)
+        added inside the beam search (ReadLM.decode), or None."""
         self.model = ReadLM(model_dir, lexicon, device=device)
         self.prefix = _NoPrefix()
         self.beam, self.reading, self.word, self.context_chars = beam, reading, word, context_chars
+        self.ngram = ngram
 
     def decode(
         self,
@@ -539,5 +576,6 @@ class ReadLMLead:
             locks=locks,
             user=user,
             history=history,
+            ngram=self.ngram,
         )
         return out[:k]

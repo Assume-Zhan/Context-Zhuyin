@@ -488,6 +488,13 @@ def main() -> None:
         "the reranker searching with the n-gram; needs --reranker and --memory",
     )
     ap.add_argument(
+        "--readlm-ngram",
+        type=float,
+        default=0.0,
+        help="weight of the char n-gram inside the reading LM's beam search; 0: the model alone. "
+        "0.75 (tuned on data/ctx-eval): CER 1.73 -> 1.34 there, dict-dev cv 3.67 -> 2.18, ~5 ms more",
+    )
+    ap.add_argument(
         "--context-chars",
         type=int,
         default=200,
@@ -528,7 +535,8 @@ def main() -> None:
         if args.readlm and args.memory:
             from zhuyin_rescore.readlm import ReadLMLead
 
-            lead = ReadLMLead(args.readlm, engine.lexicon, args.device)
+            ngram = (engine.ngram, args.readlm_ngram) if args.readlm_ngram else None
+            lead = ReadLMLead(args.readlm, engine.lexicon, args.device, ngram=ngram)
         elif args.memory and args.reranker_type == "qwen" and not args.graph:
             from zhuyin_rescore.lm_decoder import LMDecoder
 

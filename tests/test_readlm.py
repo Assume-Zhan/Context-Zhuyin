@@ -101,3 +101,34 @@ def test_score_matches_the_beam(lead):
     scores = m.score("今天的天氣", texts, DAN_WO + ["ㄏㄠˇ"])
     for (_, want), got in zip(beam, scores, strict=True):
         assert abs(want - got) < 0.05
+
+
+def test_ngram_fusion_steers_the_beam(lead):
+    from zhuyin_rescore.ngram import CharNgram
+
+    ng = CharNgram.train(["但我們走了", "但我還在", "但我知道"] * 5, order=4, min_char_count=1, min_count={})
+    out = lead.model.decode("", DAN_WO, 8, 0.0, ngram=(ng, 50.0))
+    texts = [t for t, _ in out]
+    assert texts[0] == "但我"
+    assert len(texts) == len(set(texts)) and all(len(t) == 2 for t in texts)
+
+
+def test_lead_passes_its_ngram(model_dir, lexicon):
+    from zhuyin_rescore.ngram import CharNgram
+    from zhuyin_rescore.readlm import ReadLMLead
+
+    ng = CharNgram.train(["但我們走了", "但我還在", "但我知道"] * 5, order=4, min_char_count=1, min_count={})
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    lead = ReadLMLead(model_dir, lexicon, device=device, ngram=(ng, 50.0))
+    assert lead.decode("", DAN_WO)[0][0] == "但我"
+
+
+def test_learned_phrase_beats_the_ngram(lead):
+    from zhuyin_ime.userstore import UserStore
+    from zhuyin_rescore.ngram import CharNgram
+
+    ng = CharNgram.train(["但我們走了", "但我還在", "但我知道"] * 5, order=4, min_char_count=1, min_count={})
+    user = UserStore()
+    for _ in range(3):
+        user.learn([("彈我", tuple(DAN_WO), "")])
+    assert lead.model.decode("", DAN_WO, 8, 0.0, ngram=(ng, 50.0), user=user)[0][0] == "彈我"
