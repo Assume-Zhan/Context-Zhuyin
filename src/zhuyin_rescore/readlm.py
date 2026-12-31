@@ -547,15 +547,18 @@ class ReadLMLead:
         word: tuple[float, float] = (3.0, 0.0),
         context_chars: int = 200,
         ngram=None,
+        copy: tuple[float, float] = (0.0, 0.0),
     ):
         """Defaults: beam 8 and word bonus 3, chosen on data/dict-dev; reading
         weight 0.5, with which a model trained with --read-aug loses nothing
         on dict-dev; 200 characters of context. ngram: (CharNgram, weight)
-        added inside the beam search (ReadLM.decode), or None."""
+        added inside the beam search (ReadLM.decode), or None. copy: the
+        cache bonus of ReadLM.decode over the whole prompt (the text memory
+        too, not only the last context_chars that the model reads)."""
         self.model = ReadLM(model_dir, lexicon, device=device)
         self.prefix = _NoPrefix()
         self.beam, self.reading, self.word, self.context_chars = beam, reading, word, context_chars
-        self.ngram = ngram
+        self.ngram, self.copy = ngram, copy
 
     def decode(
         self,
@@ -577,5 +580,7 @@ class ReadLMLead:
             user=user,
             history=history,
             ngram=self.ngram,
+            cache=self.copy,
+            memory=prompt,
         )
         return out[:k]

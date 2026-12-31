@@ -495,6 +495,16 @@ def main() -> None:
         "0.75 (tuned on data/ctx-eval): CER 1.73 -> 1.34 there, dict-dev cv 3.67 -> 2.18, ~5 ms more",
     )
     ap.add_argument(
+        "--readlm-copy",
+        type=float,
+        nargs=2,
+        default=(0.0, 0.0),
+        metavar=("U", "V"),
+        help="--readlm only: bonus for characters that occur in the text memory (U) and per further "
+        "character of a string of it they continue (V); 0.5 3 (with --readlm-ngram 0.75): repeated "
+        "rare strings 7.7%% -> 1.0%% CER, data/ctx-eval -0.10 pts",
+    )
+    ap.add_argument(
         "--context-chars",
         type=int,
         default=200,
@@ -536,7 +546,9 @@ def main() -> None:
             from zhuyin_rescore.readlm import ReadLMLead
 
             ngram = (engine.ngram, args.readlm_ngram) if args.readlm_ngram else None
-            lead = ReadLMLead(args.readlm, engine.lexicon, args.device, ngram=ngram)
+            lead = ReadLMLead(
+                args.readlm, engine.lexicon, args.device, ngram=ngram, copy=tuple(args.readlm_copy)
+            )
         elif args.memory and args.reranker_type == "qwen" and not args.graph:
             from zhuyin_rescore.lm_decoder import LMDecoder
 

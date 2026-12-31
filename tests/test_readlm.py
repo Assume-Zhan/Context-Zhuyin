@@ -132,3 +132,13 @@ def test_learned_phrase_beats_the_ngram(lead):
     for _ in range(3):
         user.learn([("彈我", tuple(DAN_WO), "")])
     assert lead.model.decode("", DAN_WO, 8, 0.0, ngram=(ng, 50.0), user=user)[0][0] == "彈我"
+
+
+def test_lead_copies_from_the_whole_memory(model_dir, lexicon):
+    from zhuyin_rescore.readlm import ReadLMLead
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    lead = ReadLMLead(model_dir, lexicon, device=device, context_chars=4, copy=(50.0, 0.0))
+    # The phrase lies beyond the last 4 characters the model reads; the bonus
+    # still sees it in the whole prompt.
+    assert lead.decode("彈我一下吧。今天天氣", DAN_WO)[0][0] == "彈我"
